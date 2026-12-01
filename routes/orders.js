@@ -16,6 +16,7 @@ import {
   sendOrderCancelledEmail,
 } from "../lib/mailer.js";
 import { syncOrderShipment } from "../lib/shipmentTracking.js";
+import { applyCourierStatusToOrder } from "../lib/courierStatusMap.js";
 import { requirePermission } from "../lib/permissions.js";
 import { getCourierLabelMap } from "../lib/courierDefaults.js";
 import {
@@ -55,7 +56,13 @@ const isDhaka = (city) =>
 
 // Case-insensitive/trim match helper for zone & area names.
 const sameName = (a, b) =>
-  !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+  !!a &&
+  !!b &&
+  a
+    .trim()
+    .toLowerCase()
+    .replace(/ corporat$/, " corporation") ===
+    b.trim().toLowerCase().replace(/ corporat$/, " corporation");
 
 /**
  * Location-aware base shipping, driven by the admin-configured
@@ -73,7 +80,7 @@ const calcBaseShipping = async (city, zone, area) => {
   const Setting = (await import("../models/Setting.js")).default;
   const settings = await Setting.findOne().select("deliveryCharge").lean();
   const config = settings?.deliveryCharge || {};
-  const insideDhaka = config.insideDhaka ?? 70;
+  const insideDhaka = config.insideDhaka ?? 80;
   const outsideDhaka = config.outsideDhaka ?? 130;
 
   if (!isDhaka(city)) return outsideDhaka;
@@ -1531,13 +1538,14 @@ router.post("/webhooks/steadfast", async (req, res) => {
 
     order.shipment.courierStatus = String(message);
     order.shipment.lastSyncAt = new Date();
+    await applyCourierStatusToOrder(
+      order,
+      payload.status || message,
+      "steadfast",
+    );
 
-    // DISPLAY-ONLY: the webhook records the courier's raw status + tracking event
-    // history, but must never change the business order status. Substring matching
-    // on status_type (e.g. .includes("deliver")) wrongly matched phrases like
-    // "At Delivery Hub" / "Out for Delivery" and flipped orders to "delivered".
-    // Order status now changes only through a manual admin/moderator action
-    // (PUT /api/admin/orders/:id/status), which records changedBy in the history.
+    // Only exact, known courier phrases advance the internal order status
+    // (see courierStatusMap.js). Ambiguous tracking messages stay display-only.
 
     order.updatedAt = new Date();
     await order.save();
@@ -1570,6 +1578,7 @@ router.post("/webhooks/pathao", async (req, res) => {
       payload.order_status ||
       payload.order_status_slug ||
       payload.status ||
+      payload.event ||
       null;
 
     if (!consignmentId) {
@@ -1588,6 +1597,7 @@ router.post("/webhooks/pathao", async (req, res) => {
     await syncOrderShipment(order, { force: true });
     if (courierStatus) {
       order.shipment.courierStatus = String(courierStatus);
+      await applyCourierStatusToOrder(order, courierStatus, "pathao");
       await order.save();
     }
 
@@ -1668,7 +1678,7 @@ router.get("/track", async (req, res) => {
 router.get("/:id", async (req, res) => {
   try {
     // Accept either the raw ObjectId or the human-friendly order number
-    // (e.g. "apl0023"), so the public confirmation URL can use the clean id.
+    // (e.g. "apl-1675"), so the public confirmation URL can use the clean id.
     const order = await findOrderByIdOrSuffix(req.params.id);
     if (!order) return res.status(404).json({ error: "Order not found" });
 

@@ -74,7 +74,7 @@ const SettingsSchema = new mongoose.Schema({
   lowStockThreshold: { type: Number, default: 5 },
   defaultShipping: { type: Number, default: 0 },
   deliveryCharge: {
-    insideDhaka: { type: Number, default: 70 },
+    insideDhaka: { type: Number, default: 80 },
     outsideDhaka: { type: Number, default: 130 },
     zones: {
       type: [
@@ -455,6 +455,15 @@ const SettingsSchema = new mongoose.Schema({
     // the storefront counts down to it and hides the timer once it passes.
     timerEnabled: { type: Boolean, default: false },
     timerEndsAt: { type: String, default: "" },
+  },
+  // Shared poster displayed below the image gallery on every product detail page.
+  productDetailPoster: {
+    enabled: { type: Boolean, default: false },
+    image: {
+      url: { type: String, default: "" },
+      public_id: { type: String, default: "" },
+    },
+    link: { type: String, default: "" },
   },
   // Tabbed "Featured Products" showcase shown right after the category grid on
   // the homepage (Starbucks-style curved panel). Rendered by
