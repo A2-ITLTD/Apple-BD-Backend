@@ -29,6 +29,7 @@ import Product from "../models/Product.js";
 import ActivityLog from "../models/ActivityLog.js";
 import FAQ from "../models/FAQ.js";
 import Variation from "../models/Variation.js";
+import SpecialPage from "../models/SpecialPage.js";
 import BlogPost from "../models/BlogPost.js";
 import BlogCategory from "../models/BlogCategory.js";
 import Order from "../models/Order.js";
@@ -91,6 +92,7 @@ import {
 } from "../lib/shipmentTracking.js";
 import { sendOrderCancelledEmail } from "../lib/mailer.js";
 import { resolveAndQuote } from "./orders.js";
+import { transitionOrderInventory } from "../lib/inventory.js";
 
 const router = express.Router();
 const SALT_ROUNDS = 12; // Increased from 10 for better security
@@ -1032,7 +1034,13 @@ router.get("/inventory", requireAdmin, async (req, res) => {
           : totalStock <= threshold
             ? "low_stock"
             : "in_stock";
-      return { ...p, totalStock, hasVariants, stockStatus };
+      return {
+        ...p,
+        inventory: totalStock,
+        totalStock,
+        hasVariants,
+        stockStatus,
+      };
     });
 
     let filtered = rows;
@@ -1083,20 +1091,38 @@ router.patch("/inventory/bulk", requireAdmin, async (req, res) => {
     const { updates } = req.body;
     if (!Array.isArray(updates))
       return res.status(400).json({ error: "updates must be array" });
-    const results = await Promise.all(
-      updates.map(async ({ id, inventory, variantIndex }) => {
-        const p = await Product.findById(id);
-        if (!p) return { id, ok: false };
-        if (variantIndex != null && p.variants[variantIndex]) {
-          p.variants[variantIndex].inventory = Math.max(0, Number(inventory));
-        } else {
-          p.inventory = Math.max(0, Number(inventory));
+    const groupedUpdates = new Map();
+    updates.forEach((update) => {
+      const id = String(update.id || "");
+      if (!id) return;
+      if (!groupedUpdates.has(id)) groupedUpdates.set(id, []);
+      groupedUpdates.get(id).push(update);
+    });
+    const results = [];
+    for (const [id, productUpdates] of groupedUpdates) {
+      const product = await Product.findById(id);
+      if (!product) {
+        results.push({ id, ok: false });
+        continue;
+      }
+      for (const { inventory, variantIndex } of productUpdates) {
+        const stock = Math.max(0, Number(inventory) || 0);
+        if (variantIndex != null && product.variants[variantIndex]) {
+          product.variants[variantIndex].inventory = stock;
+        } else if (!product.variants.length) {
+          product.inventory = stock;
         }
-        await p.save();
-        clearProductCache(id);
-        return { id, ok: true };
-      }),
-    );
+      }
+      if (product.variants.length) {
+        product.inventory = product.variants.reduce(
+          (sum, variant) => sum + Math.max(0, Number(variant.inventory) || 0),
+          0,
+        );
+      }
+      await product.save();
+      clearProductCache(id);
+      results.push({ id, ok: true });
+    }
     clearProductsCache();
     res.json({ ok: true, results });
   } catch (err) {
@@ -1125,6 +1151,12 @@ router.patch("/inventory/:id", requireAdmin, async (req, res) => {
         );
     } else {
       if (inventory != null) product.inventory = Math.max(0, Number(inventory));
+    }
+    if (product.variants.length) {
+      product.inventory = product.variants.reduce(
+        (sum, variant) => sum + Math.max(0, Number(variant.inventory) || 0),
+        0,
+      );
     }
     if (allowOverselling != null)
       product.allowOverselling = Boolean(allowOverselling);
@@ -1463,7 +1495,13 @@ router.post(
           // cast numeric strings to numbers (express.json already does this for
           // top‑level fields, but nested ones may come through as strings)
           v.price = Number(v.price);
-          if (v.inventory != null) v.inventory = Number(v.inventory);
+          v.inventory = Math.max(0, Number(v.inventory) || 0);
+        }
+        if (payload.variants.length) {
+          payload.inventory = payload.variants.reduce(
+            (sum, variant) => sum + variant.inventory,
+            0,
+          );
         }
       }
 
@@ -1592,13 +1630,28 @@ router.put(
               .json({ error: "Each variant must include a price" });
           }
           v.price = Number(v.price);
-          if (v.inventory != null) v.inventory = Number(v.inventory);
+          v.inventory = Math.max(0, Number(v.inventory) || 0);
+        }
+        if (updates.variants.length) {
+          updates.inventory = updates.variants.reduce(
+            (sum, variant) => sum + variant.inventory,
+            0,
+          );
         }
       }
 
       // Load existing product first so barcode ownership can be validated before updating.
       const existing = await Product.findById(req.params.id);
       if (!existing) return res.status(404).json({ error: "Not found" });
+      const stockVariants = Array.isArray(updates.variants)
+        ? updates.variants
+        : existing.variants || [];
+      if (stockVariants.length) {
+        updates.inventory = stockVariants.reduce(
+          (sum, variant) => sum + Math.max(0, Number(variant.inventory) || 0),
+          0,
+        );
+      }
 
       // Moderators without the buying-price permission can neither change nor
       // wipe buying prices or the other cost-per-item inputs — restore the
@@ -4392,6 +4445,82 @@ router.delete(
 
 // ─── Discounts / Offers (admin CRUD) ─────────────────────────────────────────
 
+// Special storefront pages are separate from product categories. Products
+// reference these page IDs, so editing a page never changes category membership.
+const makeSpecialPageSlug = (value) =>
+  String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 90);
+
+router.get("/special-pages", requireAdmin, requireAnyPermission(["content", "catalog"]), async (_req, res) => {
+  try {
+    const items = await SpecialPage.find().sort({ createdAt: -1 }).lean();
+    res.json({ items });
+  } catch {
+    res.status(500).json({ error: "Could not load special pages" });
+  }
+});
+
+router.post("/special-pages", requireAdmin, requireAnyPermission(["content", "catalog"]), async (req, res) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    const slug = makeSpecialPageSlug(name);
+    if (!name || !slug) return res.status(400).json({ error: "Enter a page name using letters or numbers." });
+    if (await SpecialPage.exists({ slug })) return res.status(409).json({ error: "A page with this name already exists." });
+    const page = await SpecialPage.create({
+      name,
+      slug,
+      description: String(req.body?.description || "").trim(),
+      banner: req.body?.banner || {},
+      isActive: req.body?.isActive !== false,
+    });
+    res.status(201).json({ ok: true, page });
+  } catch (err) {
+    if (err?.code === 11000) return res.status(409).json({ error: "A page with this name already exists." });
+    res.status(500).json({ error: "Could not save special page" });
+  }
+});
+
+router.put("/special-pages/:id", requireAdmin, requireAnyPermission(["content", "catalog"]), async (req, res) => {
+  try {
+    const page = await SpecialPage.findById(req.params.id);
+    if (!page) return res.status(404).json({ error: "Special page not found" });
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name || "").trim();
+      const slug = makeSpecialPageSlug(name);
+      if (!name || !slug) return res.status(400).json({ error: "Enter a page name using letters or numbers." });
+      if (await SpecialPage.exists({ slug, _id: { $ne: page._id } })) return res.status(409).json({ error: "A page with this name already exists." });
+      page.name = name;
+      page.slug = slug;
+    }
+    if (req.body?.description !== undefined) page.description = String(req.body.description || "").trim();
+    if (req.body?.banner !== undefined) page.banner = req.body.banner || {};
+    if (typeof req.body?.isActive === "boolean") page.isActive = req.body.isActive;
+    await page.save();
+    res.json({ ok: true, page });
+  } catch (err) {
+    if (err?.code === 11000) return res.status(409).json({ error: "A page with this name already exists." });
+    res.status(500).json({ error: "Could not update special page" });
+  }
+});
+
+router.delete("/special-pages/:id", requireAdmin, requireAnyPermission(["content", "catalog"]), async (req, res) => {
+  try {
+    const page = await SpecialPage.findByIdAndDelete(req.params.id);
+    if (!page) return res.status(404).json({ error: "Special page not found" });
+    await Product.updateMany({ specialPageIds: page._id }, { $pull: { specialPageIds: page._id } });
+    clearProductsCache();
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: "Could not delete special page" });
+  }
+});
+
 router.get(
   "/discounts",
   requireAdmin,
@@ -5232,7 +5361,16 @@ router.post(
       });
       recordOrderEditor(order, req.admin);
 
-      await order.save();
+      const inventoryChange = await transitionOrderInventory(order, {
+        items: finalItems,
+        reserve: !["cancelled", "failed"].includes(initialStatus),
+      });
+      try {
+        await order.save();
+      } catch (saveError) {
+        await inventoryChange.rollback();
+        throw saveError;
+      }
 
       // Track coupon usage exactly like the storefront does
       if (linkedUserId && quote.appliedCoupons?.length) {
@@ -5288,7 +5426,7 @@ router.post(
         order: { ...order.toObject(), customerUserId },
       });
     } catch (err) {
-      res.status(500).json({ error: "Server error" });
+      res.status(err.status || 500).json({ error: err.message || "Server error" });
     }
   },
 );
@@ -5669,10 +5807,20 @@ router.put(
           : String(req.admin?._id || "admin"),
       });
       recordOrderEditor(order, req.admin);
+      const inventoryChange = order.inventoryReserved || order.inventoryReleasedAt
+        ? await transitionOrderInventory(order, {
+            reserve: !["cancelled", "failed"].includes(status),
+          })
+        : null;
       if (status === "delivered") {
         await creditOrderRewardPoints(order);
       }
-      await order.save();
+      try {
+        await order.save();
+      } catch (saveError) {
+        await inventoryChange?.rollback();
+        throw saveError;
+      }
       if (status === "cancelled") {
         sendOrderCancelledEmail(order, {
           reason: String(reason || "").trim(),
@@ -5681,7 +5829,7 @@ router.put(
       }
       res.json(order);
     } catch (err) {
-      res.status(500).json({ error: "Server error" });
+      res.status(err.status || 500).json({ error: err.message || "Server error" });
     }
   },
 );
@@ -5711,7 +5859,7 @@ router.put(
       const customerUserId = await resolveCustomerUserId(order);
       res.json({ ...order.toObject(), customerUserId });
     } catch (err) {
-      res.status(500).json({ error: "Server error" });
+      res.status(err.status || 500).json({ error: err.message || "Server error" });
     }
   },
 );
@@ -5728,6 +5876,7 @@ router.put(
 
       const { items, shipping, discount, total, subtotal } = req.body || {};
 
+      const previousItems = order.items.map((item) => item.toObject ? item.toObject() : { ...item });
       if (Array.isArray(items)) {
         if (items.length === 0) {
           return res
@@ -5736,6 +5885,7 @@ router.put(
         }
         order.items = items.map((item) => ({
           productId: item.productId || null,
+          variantId: item.variantId || null,
           title: String(item.title || "").trim() || "Item",
           price: Math.max(0, Number(item.price) || 0),
           quantity: Math.max(1, Number(item.quantity) || 1),
@@ -5781,11 +5931,24 @@ router.put(
       }
       recordOrderEditor(order, req.admin);
       order.updatedAt = new Date();
-      await order.save();
+      let inventoryChange = null;
+      if (order.inventoryReserved) {
+        inventoryChange = await transitionOrderInventory(order, {
+          items: order.items,
+          previousItems,
+          reserve: true,
+        });
+      }
+      try {
+        await order.save();
+      } catch (saveError) {
+        await inventoryChange?.rollback();
+        throw saveError;
+      }
       const customerUserId = await resolveCustomerUserId(order);
       res.json({ ...order.toObject(), customerUserId });
     } catch (err) {
-      res.status(500).json({ error: "Server error" });
+      res.status(err.status || 500).json({ error: err.message || "Server error" });
     }
   },
 );
@@ -6434,10 +6597,16 @@ router.put(
           slug: order.shipment.courier,
         }).lean();
         order.shipment.trackingUrl =
-          buildTrackingUrl(
-            courierDoc?.trackingUrlTemplate,
-            order.shipment.trackingId,
-          ) ||
+          (order.shipment.courier === "pathao"
+            ? defaultTrackingUrl(
+                "pathao",
+                order.shipment.trackingId,
+                order.billingDetails?.phone,
+              )
+            : buildTrackingUrl(
+                courierDoc?.trackingUrlTemplate,
+                order.shipment.trackingId,
+              )) ||
           defaultTrackingUrl(
             order.shipment.courier,
             order.shipment.trackingId,

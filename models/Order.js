@@ -17,6 +17,8 @@ const OrderItemSchema = new mongoose.Schema(
     // Stored as a plain object (not a Map) so it serialises cleanly in every
     // res.json()/toObject() path — Maps flatten to {} in some of them.
     attributes: { type: Object, default: undefined },
+    variantId: { type: String, default: null },
+    inventoryTracked: { type: Boolean, default: false },
     rewardPoints: { type: Number, default: 0 },
     isPreorder: { type: Boolean, default: false },
   },
@@ -185,6 +187,8 @@ const OrderSchema = new mongoose.Schema({
   userId: { type: String, default: null }, // MongoDB _id as string (may be null for guests)
   userEmail: { type: String, default: null },
   items: { type: [OrderItemSchema], required: true },
+  inventoryReserved: { type: Boolean, default: false },
+  inventoryReleasedAt: { type: Date, default: null },
   billingDetails: { type: BillingSchema, required: true },
   subtotal: { type: Number, required: true },
   shipping: { type: Number, default: 0 },

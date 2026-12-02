@@ -29,6 +29,7 @@ import {
   phoneMatchesOrder,
 } from "../lib/orderLookup.js";
 import { applyOrderStatusChange } from "../lib/orderStatus.js";
+import { transitionOrderInventory } from "../lib/inventory.js";
 import {
   POINTS_PER_TK,
   calcItemsRewardPoints,
@@ -103,6 +104,21 @@ const calcBaseShipping = async (city, zone, area) => {
  * Check if user is eligible for a coupon
  */
 const checkCouponEligibility = async (coupon, userId, subtotal) => {
+  // Coupons are account-bound so per-customer limits can be enforced.
+  if (!userId) {
+    return {
+      valid: false,
+      error: "Coupons require a customer account. Please sign in as a customer to use this coupon.",
+    };
+  }
+
+  if (subtotal <= 0) {
+    return {
+      valid: false,
+      error: "This coupon does not apply to any products in your cart.",
+    };
+  }
+
   // Check if coupon is active
   if (!coupon.isActive) {
     return { valid: false, error: "Coupon is not active." };
@@ -170,11 +186,6 @@ const checkCouponEligibility = async (coupon, userId, subtotal) => {
         };
       }
     }
-  } else {
-    // Guest users can't use user-specific coupons
-    if (coupon.isNewUserOnly || coupon.isFirstOrderOnly) {
-      return { valid: false, error: "Please login to use this coupon." };
-    }
   }
 
   return { valid: true };
@@ -183,13 +194,13 @@ const checkCouponEligibility = async (coupon, userId, subtotal) => {
 /**
  * Calculate discount value for a coupon
  */
-const calculateCouponDiscount = (coupon, subtotal) => {
+const calculateCouponDiscount = (coupon, eligibleSubtotal) => {
   if (coupon.discountType === "free_shipping") {
     return { type: "free_shipping", value: 0, givesFreeShipping: true };
   }
 
   if (coupon.discountType === "percentage") {
-    let discount = (subtotal * coupon.discountValue) / 100;
+    let discount = (eligibleSubtotal * coupon.discountValue) / 100;
     if (coupon.maxDiscountAmount > 0) {
       discount = Math.min(discount, coupon.maxDiscountAmount);
     }
@@ -199,7 +210,7 @@ const calculateCouponDiscount = (coupon, subtotal) => {
   // fixed
   return {
     type: "fixed",
-    value: coupon.discountValue,
+    value: Math.min(coupon.discountValue, eligibleSubtotal),
     givesFreeShipping: false,
   };
 };
@@ -293,10 +304,14 @@ const resolveAndQuote = async (
 
     // Combined generic-variant selection sent alongside color/size, e.g.
     // { Type: "8 Pin" }. Optional — the customer may leave it unset.
-    const extraAttrs = cleanAttributes(ci.attributes);
+    const extraAttrs = {
+      ...cleanAttributes(ci.attributes),
+      ...(ci.attrGroup && ci.attrValue ? { [ci.attrGroup]: ci.attrValue } : {}),
+    };
     const hasExtraAttrs = Object.keys(extraAttrs).length > 0;
 
     let unitPrice = prod.price ?? 0;
+    let selectedVariant = null;
     if (prod.variants?.length && hasExtraAttrs) {
       // Match the exact combo across Color + Size + every generic group so
       // e.g. White + 8-Pin resolves to its own variant/price. Fall back to
@@ -307,20 +322,20 @@ const resolveAndQuote = async (
         ...(ci.size ? { Size: ci.size } : {}),
         ...extraAttrs,
       };
-      let variant = matchVariantByAttributes(prod, fullAttrs);
-      if (!variant) variant = matchVariantByAttributes(prod, extraAttrs);
-      if (!variant && (ci.color || ci.size)) {
-        variant = matchVariantByAttributes(prod, {
+      selectedVariant = matchVariantByAttributes(prod, fullAttrs);
+      if (!selectedVariant) selectedVariant = matchVariantByAttributes(prod, extraAttrs);
+      if (!selectedVariant && (ci.color || ci.size)) {
+        selectedVariant = matchVariantByAttributes(prod, {
           ...(ci.color ? { Color: ci.color } : {}),
           ...(ci.size ? { Size: ci.size } : {}),
         });
       }
-      if (variant && variant.price != null && variant.price > 0) {
-        unitPrice = variant.price;
+      if (selectedVariant && selectedVariant.price != null && selectedVariant.price > 0) {
+        unitPrice = selectedVariant.price;
       }
     } else if (prod.variants?.length && (ci.color || ci.size)) {
       // Try new structure first (v.color.name, v.size)
-      let variant = prod.variants.find((v) => {
+      selectedVariant = prod.variants.find((v) => {
         const variantColor = v.color?.name?.toLowerCase()?.trim();
         const variantSize = v.size?.toLowerCase()?.trim();
         const selectedColor = ci.color?.toLowerCase()?.trim();
@@ -338,8 +353,8 @@ const resolveAndQuote = async (
       });
 
       // Fallback to old structure (v.attributes.color, v.attributes.size)
-      if (!variant) {
-        variant = prod.variants.find((v) => {
+      if (!selectedVariant) {
+        selectedVariant = prod.variants.find((v) => {
           const variantColor = v.attributes?.color?.toLowerCase()?.trim();
           const variantSize = v.attributes?.size?.toLowerCase()?.trim();
           const selectedColor = ci.color?.toLowerCase()?.trim();
@@ -358,13 +373,31 @@ const resolveAndQuote = async (
       }
 
       // Use variant price if available, otherwise fall back to base product price
-      if (variant && variant.price != null && variant.price > 0) {
-        unitPrice = variant.price;
+      if (selectedVariant && selectedVariant.price != null && selectedVariant.price > 0) {
+        unitPrice = selectedVariant.price;
       }
+    }
+    if (!selectedVariant && prod.variants?.length === 1) {
+      selectedVariant = prod.variants[0];
+      if (selectedVariant.price != null && selectedVariant.price > 0) {
+        unitPrice = selectedVariant.price;
+      }
+    }
+    if (
+      prod.variants?.length &&
+      !selectedVariant &&
+      prod.trackInventory !== false &&
+      prod.availability !== "pre_order"
+    ) {
+      const err = new Error(`Choose a product option for ${prod.title} before ordering.`);
+      err.status = 400;
+      err.code = "variant_required";
+      throw err;
     }
 
     items.push({
       productId: prod._id,
+      variantId: selectedVariant?._id ? String(selectedVariant._id) : null,
       title: prod.title,
       price: unitPrice,
       quantity: qty,
@@ -381,6 +414,17 @@ const resolveAndQuote = async (
   }
 
   const subtotal = items.reduce((s, i) => s + i.price * i.quantity, 0);
+  // A missing allowCoupons flag means true so existing products remain eligible.
+  const couponEligibleSubtotal = items.reduce((sum, item) => {
+    const product = productMap[item.productId.toString()];
+    return product?.allowCoupons === false
+      ? sum
+      : sum + item.price * item.quantity;
+  }, 0);
+  const hasCouponExcludedItems = items.some(
+    (item) =>
+      productMap[item.productId.toString()]?.allowCoupons === false,
+  );
 
   // If any cart item has product-level free shipping, shipping is always 0
   const hasFreeShipping = items.some(
@@ -425,10 +469,20 @@ const resolveAndQuote = async (
     const eligibility = await checkCouponEligibility(
       coupon,
       resolvedUserId,
-      subtotal,
+      couponEligibleSubtotal,
     );
     if (!eligibility.valid) {
       couponErrors.push({ code, error: eligibility.error });
+      continue;
+    }
+
+    // Shipping is charged for the whole order, so a free-shipping coupon
+    // cannot selectively exclude only the non-eligible products in a mixed cart.
+    if (coupon.discountType === "free_shipping" && hasCouponExcludedItems) {
+      couponErrors.push({
+        code,
+        error: "Free-shipping coupons cannot be used with products excluded from coupons.",
+      });
       continue;
     }
 
@@ -449,12 +503,21 @@ const resolveAndQuote = async (
     }
 
     // Calculate discount
-    const discountResult = calculateCouponDiscount(coupon, subtotal);
+    const discountResult = calculateCouponDiscount(
+      coupon,
+      couponEligibleSubtotal,
+    );
+    const appliedDiscountValue = discountResult.givesFreeShipping
+      ? 0
+      : Math.min(
+          discountResult.value,
+          Math.max(0, couponEligibleSubtotal - totalCouponDiscount),
+        );
 
     if (discountResult.givesFreeShipping) {
       couponGivesFreeShip = true;
     } else {
-      totalCouponDiscount += discountResult.value;
+      totalCouponDiscount += appliedDiscountValue;
     }
 
     appliedCoupons.push({
@@ -462,7 +525,7 @@ const resolveAndQuote = async (
       code: coupon.couponCode,
       title: coupon.title,
       discountType: coupon.discountType,
-      discountValue: discountResult.value,
+      discountValue: appliedDiscountValue,
       givesFreeShipping: discountResult.givesFreeShipping,
       stackable: coupon.stackable,
     });
@@ -515,6 +578,9 @@ const resolveAndQuote = async (
   return {
     items,
     subtotal,
+    couponEligibleSubtotal,
+    couponExcludedSubtotal: Math.max(0, subtotal - couponEligibleSubtotal),
+    hasCouponExcludedItems,
     baseShipping,
     shipping,
     autoDiscount: 0, // No more auto discount - all discounts come from coupons
@@ -885,6 +951,15 @@ router.post("/", orderLimiter, async (req, res) => {
 
     // userId always comes from the JWT — the client value is never trusted
     const resolvedUserId = getUserId(req) || null;
+    const requestedCouponCodes = couponCodes || couponCode || null;
+    const hasRequestedCoupon = Array.isArray(requestedCouponCodes)
+      ? requestedCouponCodes.some((code) => String(code || "").trim())
+      : Boolean(String(requestedCouponCodes || "").trim());
+    if (hasRequestedCoupon && !resolvedUserId) {
+      return res.status(401).json({
+        error: "Coupons require a customer account. Please sign in as a customer to use coupons.",
+      });
+    }
 
     // All pricing is computed by the shared helper — no client figures trusted
     let quote;
@@ -963,7 +1038,13 @@ router.post("/", orderLimiter, async (req, res) => {
       userAgent: req.headers["user-agent"] || "",
     });
 
-    await order.save();
+    const inventoryChange = await transitionOrderInventory(order, { items, reserve: true });
+    try {
+      await order.save();
+    } catch (saveError) {
+      await inventoryChange.rollback();
+      throw saveError;
+    }
 
     // Grant this browser access to its own order (view full confirmation +
     // self-edit/cancel) even when checking out as a guest.
@@ -1094,7 +1175,7 @@ router.post("/", orderLimiter, async (req, res) => {
         "Payment gateway initialisation failed. Please try again.",
     });
   } catch (err) {
-    res.status(500).json({ error: "Server error placing order." });
+    res.status(err.status || 500).json({ error: err.message || "Server error placing order." });
   }
 });
 
@@ -1274,6 +1355,11 @@ router.post("/:id/pay", async (req, res) => {
         .status(400)
         .json({ error: "This order has already been paid." });
     }
+    if (["cancelled", "returned"].includes(order.status)) {
+      return res
+        .status(400)
+        .json({ error: `A ${order.status} order cannot be paid again.` });
+    }
     if (!["unpaid", "failed"].includes(order.paymentStatus)) {
       return res
         .status(400)
@@ -1290,7 +1376,13 @@ router.post("/:id/pay", async (req, res) => {
     order.status = "pending";
     order.paymentStatus = "unpaid";
     order.updatedAt = new Date();
-    await order.save();
+    const inventoryChange = await transitionOrderInventory(order, { reserve: true });
+    try {
+      await order.save();
+    } catch (saveError) {
+      await inventoryChange.rollback();
+      throw saveError;
+    }
 
     const tranId = order._id.toString();
     const billing = order.billingDetails || {};
@@ -1340,7 +1432,7 @@ router.post("/:id/pay", async (req, res) => {
         "Payment gateway failed. Please try again.",
     });
   } catch (err) {
-    res.status(500).json({ error: "Server error." });
+    res.status(err.status || 500).json({ error: err.message || "Server error." });
   }
 });
 
@@ -1577,6 +1669,8 @@ router.post("/webhooks/pathao", async (req, res) => {
     const courierStatus =
       payload.order_status ||
       payload.order_status_slug ||
+      payload.status_label ||
+      payload.status_name ||
       payload.status ||
       payload.event ||
       null;
@@ -1774,7 +1868,13 @@ router.patch("/:id/cancel", async (req, res) => {
     });
     order.paymentStatus = "cancelled";
     order.updatedAt = new Date();
-    await order.save();
+    const inventoryChange = await transitionOrderInventory(order, { reserve: false });
+    try {
+      await order.save();
+    } catch (saveError) {
+      await inventoryChange.rollback();
+      throw saveError;
+    }
 
     if (order.userId && order.rewardPointsRedeemed > 0) {
       await refundUserRewardPoints(order.userId, order.rewardPointsRedeemed);
@@ -1819,6 +1919,7 @@ router.patch("/:id/edit", async (req, res) => {
 
     const { note, address, phone, billingDetails, items, addItems } =
       req.body || {};
+    const previousItems = order.items.map((item) => item.toObject ? item.toObject() : { ...item });
     const billingPatch =
       billingDetails && typeof billingDetails === "object"
         ? billingDetails
@@ -1969,7 +2070,17 @@ router.patch("/:id/edit", async (req, res) => {
     order.markModified("items");
     order.markModified("billingDetails");
     order.updatedAt = new Date();
-    await order.save();
+    const inventoryChange = await transitionOrderInventory(order, {
+      items: order.items,
+      previousItems,
+      reserve: true,
+    });
+    try {
+      await order.save();
+    } catch (saveError) {
+      await inventoryChange.rollback();
+      throw saveError;
+    }
 
     res.json({ ok: true, order });
   } catch (err) {

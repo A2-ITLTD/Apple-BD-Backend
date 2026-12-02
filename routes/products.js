@@ -53,7 +53,7 @@ const CARD_SELECT = [
   "_id title slug price compareAtPrice images",
   "availability inventory badges averageRating reviewCount",
   "freeShipping flashSale flashSalePrice flashSaleEndsAt",
-  "variants categoryId department status updatedAt monthlySold",
+  "variants categoryId specialPageIds department status updatedAt monthlySold",
   "coupon featured clearance rewardPoints",
   "skinTypes spf fragranceFree parabenFree crueltyFree vegan",
 ].join(" ");
@@ -66,6 +66,7 @@ router.get("/", async (req, res) => {
       q,
       suggest,
       ids,
+      specialPageIds,
       categoryId,
       badge,
       flag,
@@ -103,6 +104,10 @@ router.get("/", async (req, res) => {
         .filter((id) => /^[a-f\d]{24}$/i.test(id));
       filter._id = { $in: list.length ? list : [null] };
     }
+    if (specialPageIds) {
+      const pageIds = String(specialPageIds).split(",").map((id) => id.trim()).filter((id) => /^[a-f\d]{24}$/i.test(id));
+      filter.specialPageIds = { $in: pageIds.length ? pageIds : [null] };
+    }
     if (categoryId) {
       // allow comma-separated list of ids
       const ids = String(categoryId)
@@ -129,26 +134,37 @@ router.get("/", async (req, res) => {
       // for both autocomplete (suggest) and full search.
       const clean = String(q).trim().slice(0, 200);
       const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      // Anchor to a word boundary so a token matches at the START of a word
-      // ("dj" → "DJ01", "iph" → "iPhone") but NOT mid-word ("dj" must not hit
-      // "a-dj-ust" / "adjustable" inside a description). This is what was
-      // pulling unrelated products into results.
-      const wb = (tok) => `\\b${esc(tok)}`;
+      // Match at the start of an ASCII word while allowing Bengali text to
+      // begin a match. JavaScript/Mongo `\\b` treats Bengali letters as
+      // non-word characters, so it fails at the beginning of Bengali names.
+      const wb = (tok) => `(?:^|[^A-Za-z0-9_])${esc(tok)}`;
       if (suggest) {
         const qEsc = wb(clean);
         filter.$or = [
           { title: { $regex: qEsc, $options: "i" } },
           { department: { $regex: qEsc, $options: "i" } },
+          { description: { $regex: qEsc, $options: "i" } },
+          { "detailedDescription.content": { $regex: qEsc, $options: "i" } },
         ];
       } else {
         // Full search: split into whitespace-separated tokens and require every
         // token to match at least one field. This keeps multi-word queries
         // precise ("iphone 15" needs both) while still matching partial tokens.
-        // NOTE: description is intentionally excluded. Matching it pulls in
-        // unrelated accessories that merely MENTION the term (e.g. a power
-        // adapter whose description says "charges your Apple Watch" showing up
-        // for a "watch" search). Search name/brand/identifiers only.
-        const fields = ["title", "department", "sku", "barcode", "slug"];
+        // Include product descriptions so shoppers can find products by their
+        // features as well as their names. Every token must still match, which
+        // limits unrelated results for multi-word searches.
+        const fields = [
+          "title",
+          "department",
+          "sku",
+          "barcode",
+          "slug",
+          "description",
+          "detailedDescription.content",
+          "specifications.value",
+          "ingredients.inciName",
+          "activeIngredients.name",
+        ];
         const tokens = clean.split(/\s+/).filter(Boolean);
         const perToken = (tok) => ({
           $or: fields.map((f) => ({ [f]: { $regex: wb(tok), $options: "i" } })),
@@ -533,7 +549,7 @@ router.get("/batch", async (req, res) => {
     // variant-price lookup.  Strip reviews/faqs/ingredients to keep payload small.
     const products = await Product.find({ _id: { $in: ids }, deletedAt: null })
       .select(
-        "_id title price compareAtPrice images availability inventory slug variants freeShipping",
+        "_id title price compareAtPrice images availability inventory slug variants freeShipping allowCoupons",
       )
       .lean();
     res.json({ products: products.map(stripBuyingPrice) });

@@ -10,14 +10,18 @@ const router = express.Router();
 /**
  * Extract user ID from JWT token (if logged in)
  */
-const getUserId = (req) => {
+const getSessionIdentity = (req) => {
   try {
     const token = req.cookies?.token;
-    if (!token) return null;
+    if (!token) return { userId: null, isAdminSession: false };
     const payload = jwt.verify(token, process.env.JWT_SECRET);
-    return payload.type === 'admin' ? null : payload.id?.toString() ?? null;
+    const isAdminSession = payload.type === 'admin';
+    return {
+      userId: isAdminSession ? null : payload.id?.toString() ?? null,
+      isAdminSession,
+    };
   } catch {
-    return null;
+    return { userId: null, isAdminSession: false };
   }
 };
 
@@ -33,7 +37,14 @@ const isCouponExpired = (coupon) => {
  * Check if user is eligible for a coupon
  * Returns { eligible: boolean, reason?: string }
  */
-const checkUserEligibility = async (coupon, userId, userDoc = null) => {
+const checkUserEligibility = async (
+  coupon,
+  userId,
+  userDoc = null,
+  eligibleSubtotal = 0,
+  hasCouponExcludedItems = false,
+  isAdminSession = false,
+) => {
   // Check if coupon is active
   if (!coupon.isActive) {
     return { eligible: false, reason: 'Coupon is not active' };
@@ -49,12 +60,28 @@ const checkUserEligibility = async (coupon, userId, userDoc = null) => {
     return { eligible: false, reason: 'Coupon usage limit reached' };
   }
 
-  // For guest users, they can't use user-specific coupons
+  // Coupons are account-bound so per-customer limits can be enforced.
   if (!userId) {
-    if (coupon.isNewUserOnly || coupon.isFirstOrderOnly) {
-      return { eligible: false, reason: 'Please login to use this coupon' };
-    }
-    return { eligible: true };
+    return {
+      eligible: false,
+      reason: isAdminSession
+        ? 'Coupons are for customer accounts. Sign in with a customer account to use this coupon.'
+        : 'Please login to use this coupon',
+    };
+  }
+
+  if (eligibleSubtotal <= 0) {
+    return {
+      eligible: false,
+      reason: 'This coupon does not apply to any products in your cart',
+    };
+  }
+
+  if (coupon.discountType === 'free_shipping' && hasCouponExcludedItems) {
+    return {
+      eligible: false,
+      reason: 'Free-shipping coupons cannot be used with products excluded from coupons',
+    };
   }
 
   // Fetch user if not provided
@@ -120,12 +147,13 @@ const calculatePotentialSavings = (coupon, subtotal = 0) => {
  */
 router.get('/', async (req, res) => {
   try {
-    const userId = getUserId(req);
+    const { userId, isAdminSession } = getSessionIdentity(req);
     const subtotal = parseFloat(req.query.subtotal) || 0;
+    const hasCouponExcludedItems = req.query.hasCouponExcludedItems === 'true';
     
     // Get user doc if logged in
     let userDoc = null;
-    let isFirstOrder = true;
+    let isFirstOrder = false;
     if (userId) {
       userDoc = await User.findById(userId).select('createdAt').lean();
       const orderCount = await Order.countDocuments({ 
@@ -147,7 +175,14 @@ router.get('/', async (req, res) => {
 
     // Process each coupon with eligibility and progress info
     const processedCoupons = await Promise.all(coupons.map(async (coupon) => {
-      const eligibility = await checkUserEligibility(coupon, userId, userDoc);
+      const eligibility = await checkUserEligibility(
+        coupon,
+        userId,
+        userDoc,
+        subtotal,
+        hasCouponExcludedItems,
+        isAdminSession,
+      );
       const savings = calculatePotentialSavings(coupon, subtotal);
       
       // Calculate progress towards minimum order
@@ -160,7 +195,7 @@ router.get('/', async (req, res) => {
             required: coupon.minOrderAmount,
             remaining,
             percentage: Math.min(100, (subtotal / coupon.minOrderAmount) * 100),
-            message: `Buy ৳${Math.ceil(remaining)} more to unlock`,
+            message: `Add ৳${Math.ceil(remaining)} more in eligible products to unlock`,
           };
         } else {
           progress = {
@@ -217,6 +252,7 @@ router.get('/', async (req, res) => {
       other: otherCoupons,
       almostUnlocked,
       isLoggedIn: !!userId,
+      isAdminSession,
       isFirstOrder,
       isNewUser: userDoc ? (Date.now() - new Date(userDoc.createdAt).getTime() < 30 * 24 * 60 * 60 * 1000) : false,
     });
@@ -232,12 +268,16 @@ router.get('/', async (req, res) => {
  */
 router.get('/progress', async (req, res) => {
   try {
-    const userId = getUserId(req);
+    const { userId } = getSessionIdentity(req);
     const subtotal = parseFloat(req.query.subtotal) || 0;
+    const hasCouponExcludedItems = req.query.hasCouponExcludedItems === 'true';
+    const cartSubtotal = Number.isFinite(parseFloat(req.query.cartSubtotal))
+      ? parseFloat(req.query.cartSubtotal)
+      : subtotal;
 
     // Get user info
     let userDoc = null;
-    let isFirstOrder = true;
+    let isFirstOrder = false;
     if (userId) {
       userDoc = await User.findById(userId).select('createdAt').lean();
       const orderCount = await Order.countDocuments({ 
@@ -262,6 +302,10 @@ router.get('/progress', async (req, res) => {
     // Filter by user eligibility
     const progressItems = [];
     for (const coupon of coupons) {
+      if (!userId) continue;
+      if (coupon.discountType === 'free_shipping' && hasCouponExcludedItems) {
+        continue;
+      }
       // Skip if user not eligible
       if (coupon.isNewUserOnly && !isNewUser) continue;
       if (coupon.isFirstOrderOnly && !isFirstOrder) continue;
@@ -277,7 +321,7 @@ router.get('/progress', async (req, res) => {
         discountType: coupon.discountType,
         discountValue: coupon.discountValue,
         savings,
-        message: `Buy ৳${Math.ceil(remaining)} more to get ${savings.text}`,
+        message: `Add ৳${Math.ceil(remaining)} more in eligible products to get ${savings.text}`,
         theme: coupon.theme,
       });
 
@@ -286,8 +330,8 @@ router.get('/progress', async (req, res) => {
     }
 
     // Free shipping threshold (built-in at 999)
-    if (subtotal < 999) {
-      const remaining = 999 - subtotal;
+    if (cartSubtotal < 999) {
+      const remaining = 999 - cartSubtotal;
       progressItems.unshift({
         type: 'builtin',
         title: 'Free Delivery',

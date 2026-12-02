@@ -35,6 +35,7 @@ import cookieParser from "cookie-parser";
 import authRoutes from "./routes/auth.js";
 import adminRoutes from "./routes/admin.js";
 import productRoutes from "./routes/products.js";
+import specialPageRoutes from "./routes/specialPages.js";
 import blogRoutes from "./routes/blog.js";
 import userRoutes from "./routes/user.js";
 import orderRoutes from "./routes/orders.js";
@@ -277,6 +278,8 @@ app.use("/api/orders", orderRoutes); // order placement, payment callbacks, orde
 app.use("/api/coupons", couponRoutes); // coupon listing, eligibility checking, progress indicators
 
 app.use("/api/products", productRoutes); //here have all of the product related routes like add product, update product, delete product, get products etc.
+app.use("/api/special-pages", specialPageRoutes);
+app.use("/api/special-pages", specialPageRoutes);
 
 app.use("/api/blog", blogRoutes); //here have all of the blog related routes like add blog, update blog, delete blog, get blogs etc.
 

@@ -48,6 +48,7 @@ const ProductSchema = new mongoose.Schema(
     barcode: { type: String, index: true, sparse: true },
     category: { type: String, default: "general" },
     categoryId: { type: mongoose.Schema.Types.ObjectId, ref: "Category" },
+    specialPageIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "SpecialPage" }],
     department: { type: String }, // Brand/department (e.g., ryans, asus, cosrx)
     productType: { type: String, enum: ['general', 'skincare', 'electronics'], default: 'general' },
     // admin-visible badges (e.g. best_seller, hot, new_arrival)
@@ -149,7 +150,9 @@ const ProductSchema = new mongoose.Schema(
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "Admin" },
 
     // promotion flags (admin toggles)
-    coupon: { type: Boolean, default: false }, // eligible for coupons
+    coupon: { type: Boolean, default: false }, // product badge/tag only
+    // Missing on older products is treated as true during checkout for compatibility.
+    allowCoupons: { type: Boolean, default: true },
     flashSale: { type: Boolean, default: false },
     flashSalePrice: { type: Number, default: null },
     flashSaleStartsAt: { type: Date, default: null },
@@ -268,6 +271,7 @@ ProductSchema.index({ deletedAt: 1 }); // trash listing + cron cleanup sweep
 ProductSchema.index({ flashSale: 1, flashSaleEndsAt: 1 });
 ProductSchema.index({ title: "text", slug: "text", description: "text", "ingredients.inciName": "text" });
 ProductSchema.index({ categoryId: 1, price: 1 });
+ProductSchema.index({ specialPageIds: 1, status: 1 });
 ProductSchema.index({ featured: 1, monthlySold: -1 });
 ProductSchema.index({ spf: 1 }, { sparse: true });
 ProductSchema.index({ status: 1, categoryId: 1, createdAt: -1 });
