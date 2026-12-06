@@ -12,7 +12,7 @@
     "db:backfill-status": "node scripts/backfillCourierStatus.js"
   },
   "dependencies": {
-    "bcrypt": "^5.1.0",
+    "bcrypt": "6.0.0",
     "cloudinary": "^1.35.0",
     "compression": "^1.8.1",
     "cookie-parser": "^1.4.7",
