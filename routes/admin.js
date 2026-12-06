@@ -2969,21 +2969,112 @@ router.get(
   requirePermission("customers"),
   async (req, res) => {
     try {
-      const { q = "", limit = 200, includeStats } = req.query;
+      const q = String(req.query.q || "").trim().slice(0, 120);
+      const requestedPage = Math.floor(Number(req.query.page) || 1);
+      const page = Math.min(1_000_000, Math.max(1, Number.isFinite(requestedPage) ? requestedPage : 1));
+      const limit = Math.min(100, Math.max(1, Math.floor(Number(req.query.limit) || 50)));
+      const skip = (page - 1) * limit;
+      if (req.query.type === "guest") {
+        const escapedQuery = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const guestMatch = {
+          $or: [
+            { "billingDetails.email": { $exists: true, $nin: ["", null] } },
+            { userEmail: { $exists: true, $nin: ["", null] } },
+            { "billingDetails.phone": { $exists: true, $nin: ["", null] } },
+          ],
+        };
+        const guestPipeline = [
+          { $match: { userId: { $in: [null, ""] }, deletedAt: null, ...guestMatch } },
+          { $addFields: {
+            _customerEmail: { $toLower: { $trim: { input: { $ifNull: ["$billingDetails.email", "$userEmail"] } } } },
+            _customerPhone: { $trim: { input: { $ifNull: ["$billingDetails.phone", ""] } } },
+          } },
+          { $addFields: { _customerKey: { $cond: [{ $ne: ["$_customerEmail", ""] }, "$_customerEmail", { $concat: ["phone:", "$_customerPhone"] }] } } },
+          { $match: { _customerKey: { $ne: "phone:" } } },
+          { $group: {
+            _id: "$_customerKey",
+            name: { $first: "$billingDetails.name" },
+            email: { $first: "$_customerEmail" },
+            mobile: { $first: "$_customerPhone" },
+            createdAt: { $max: "$createdAt" },
+            totalOrders: { $sum: 1 },
+            delivered: { $sum: { $cond: [{ $eq: ["$status", "delivered"] }, 1, 0] } },
+            cancelled: { $sum: { $cond: [{ $eq: ["$status", "cancelled"] }, 1, 0] } },
+            returned: { $sum: { $cond: [{ $eq: ["$status", "failed"] }, 1, 0] } },
+            rejected: { $sum: { $cond: [{ $eq: ["$status", "rejected"] }, 1, 0] } },
+            pending: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$status", "pending"] }, "pending"] }, 1, 0] } },
+          } },
+          { $lookup: {
+            from: User.collection.name,
+            let: { guestEmail: "$_id", guestPhone: "$mobile" },
+            pipeline: [{ $match: { $expr: { $or: [
+              { $and: [{ $ne: ["$$guestEmail", ""] }, { $eq: [{ $toLower: "$email" }, "$$guestEmail"] }] },
+              { $and: [{ $ne: ["$$guestPhone", ""] }, { $eq: ["$mobile", "$$guestPhone"] }] },
+            ] } } }, { $project: { _id: 1 } }],
+            as: "matchingAccount",
+          } },
+          { $match: { matchingAccount: { $size: 0 } } },
+        ];
+        if (q) {
+          const re = new RegExp(escapedQuery, "i");
+          guestPipeline.push({ $match: { $or: [{ name: re }, { email: re }, { mobile: re }] } });
+        }
+        guestPipeline.push({ $facet: {
+          metadata: [{ $count: "total" }],
+          items: [{ $sort: { createdAt: -1, _id: 1 } }, { $skip: skip }, { $limit: limit }],
+        } });
+        const [result] = await Order.aggregate(guestPipeline).allowDiskUse(true);
+        const guestItems = (result?.items || []).map((guest) => {
+          const completed = guest.delivered + guest.cancelled + guest.returned + guest.rejected;
+          const deliverySuccessRate = completed
+            ? Math.round((guest.delivered / completed) * 100)
+            : Math.round((guest.delivered / Math.max(guest.totalOrders, 1)) * 100);
+          const cancellationRate = Math.round((guest.cancelled / guest.totalOrders) * 100);
+          const rejectionRate = Math.round((guest.rejected / guest.totalOrders) * 100);
+          const returnRate = Math.round((guest.returned / guest.totalOrders) * 100);
+          const pendingRate = Math.round((guest.pending / guest.totalOrders) * 100);
+          const riskScore = Math.min(100, Math.round(cancellationRate * 0.35 + rejectionRate * 0.25 + returnRate * 0.25 + pendingRate * 0.1 + Math.max(0, 100 - deliverySuccessRate) * 0.15));
+          return {
+            _id: `guest:${guest._id}`,
+            name: guest.name || "Guest buyer",
+            email: guest.email || "",
+            mobile: guest.mobile || "",
+            createdAt: guest.createdAt,
+            isGuestRecord: true,
+            orderSummary: {
+              totalOrders: guest.totalOrders,
+              delivered: guest.delivered,
+              cancelled: guest.cancelled,
+              returned: guest.returned,
+              deliverySuccessRate,
+              riskScore,
+              riskLevel: riskScore >= 65 ? "high" : riskScore >= 35 ? "medium" : "low",
+            },
+          };
+        });
+        const total = result?.metadata?.[0]?.total || 0;
+        return res.json({ items: guestItems, page, limit, total, totalPages: Math.ceil(total / limit), type: "guest" });
+      }
       const filter = {};
       if (q) {
+        // Search as literal text. User input must not become executable regex syntax.
+        const escapedQuery = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         filter.$or = [
-          { email: new RegExp(q, "i") },
-          { name: new RegExp(q, "i") },
-          { mobile: new RegExp(q, "i") },
+          { email: new RegExp(escapedQuery, "i") },
+          { name: new RegExp(escapedQuery, "i") },
+          { mobile: new RegExp(escapedQuery, "i") },
         ];
       }
-      const users = await User.find(filter)
+      const [users, total] = await Promise.all([
+        User.find(filter)
         .select("-hashedPassword -resetToken -resetExpires")
         .populate("tags")
         .sort({ createdAt: -1 })
-        .limit(Number(limit))
-        .lean();
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+        User.countDocuments(filter),
+      ]);
 
       // Newsletter signups from the public storefront (footer/hero) land in the
       // separate Subscriber collection — they do NOT flip the User's
@@ -3002,22 +3093,39 @@ router.get(
           u.newsletterSubscribed = true;
       });
 
-      let items = users;
-      if (includeStats === "1" || includeStats === "true") {
-        items = await Promise.all(
-          users.map(async (user) => {
-            const orders = await Order.find(buildCustomerOrderFilter(user))
-              .select("status shipment.courier")
-              .lean();
-            return {
-              ...user,
-              orderSummary: summarizeOrdersForList(orders),
-            };
-          }),
+      // Fetch the current page's related orders in one query instead of one
+      // database request per customer.
+      const orderConditions = users.flatMap((user) => {
+        const conditions = [{ userId: String(user._id) }];
+        if (user.email) {
+          conditions.push({ userEmail: user.email }, { "billingDetails.email": user.email });
+        }
+        if (user.mobile) {
+          const digits = String(user.mobile).replace(/\D/g, "");
+          const last10 = digits.slice(-10);
+          conditions.push(last10.length >= 8
+            ? { "billingDetails.phone": new RegExp(`${last10}$`) }
+            : { "billingDetails.phone": user.mobile });
+        }
+        return conditions;
+      });
+      const relatedOrders = orderConditions.length
+        ? await Order.find({ $or: orderConditions }).select("userId userEmail billingDetails.email billingDetails.phone status shipment.courier").lean()
+        : [];
+      const items = users.map((user) => {
+        const phoneSuffix = user.mobile
+          ? String(user.mobile).replace(/\D/g, "").slice(-10)
+          : "";
+        const orders = relatedOrders.filter((order) =>
+          String(order.userId || "") === String(user._id) ||
+          (user.email && (order.userEmail === user.email || order.billingDetails?.email === user.email)) ||
+          (phoneSuffix.length >= 8 && String(order.billingDetails?.phone || "").replace(/\D/g, "").endsWith(phoneSuffix)) ||
+          (user.mobile && phoneSuffix.length < 8 && order.billingDetails?.phone === user.mobile),
         );
-      }
+        return { ...user, orderSummary: summarizeOrdersForList(orders) };
+      });
 
-      res.json({ items });
+      res.json({ items, page, limit, total, totalPages: Math.ceil(total / limit) });
     } catch (err) {
       res.status(500).json({ error: "Server error" });
     }
@@ -3049,10 +3157,8 @@ router.get(
   },
 );
 
-router.put("/users/:id", requireAdmin, async (req, res) => {
+router.put("/users/:id", requireAdmin, requirePermission("customers.manage"), async (req, res) => {
   try {
-    if (req.admin.role !== "admin")
-      return res.status(403).json({ error: "Admin access required" });
     const { name, mobile, isVerified, tags } = req.body || {};
     const u = await User.findById(req.params.id);
     if (!u) return res.status(404).json({ error: "Not found" });
@@ -3095,10 +3201,8 @@ router.put("/users/:id", requireAdmin, async (req, res) => {
   }
 });
 
-router.delete("/users/:id", requireAdmin, async (req, res) => {
+router.delete("/users/:id", requireAdmin, requirePermission("customers.delete"), async (req, res) => {
   try {
-    if (req.admin.role !== "admin")
-      return res.status(403).json({ error: "Admin access required" });
     const u = await User.findById(req.params.id);
     if (!u) return res.status(404).json({ error: "Not found" });
     if (u.role === "admin")
