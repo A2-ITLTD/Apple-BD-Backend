@@ -33,6 +33,7 @@ import SpecialPage from "../models/SpecialPage.js";
 import BlogPost from "../models/BlogPost.js";
 import BlogCategory from "../models/BlogCategory.js";
 import Order from "../models/Order.js";
+import RewardLedger from "../models/RewardLedger.js";
 import Subscriber from "../models/Subscriber.js";
 import Courier from "../models/Courier.js";
 import TimelinePreset from "../models/TimelinePreset.js";
@@ -82,6 +83,7 @@ import {
   creditOrderRewardPoints,
   POINTS_PER_TK,
   pointsToTk,
+  getRewardProgram,
   enrichOrderItemsWithRewardPoints,
   calcItemsRewardPoints,
 } from "../lib/rewards.js";
@@ -5349,6 +5351,9 @@ router.post(
             discountValue: c.discountValue,
           })) || [],
         rewardPointsEarned: quote.rewardPointsEarned || 0,
+        rewardPointsBonus: quote.rewardPointsBonus || 0,
+        rewardPointsSpendBonus: quote.rewardPointsSpendBonus || 0,
+        rewardPointsExpiryDays: quote.rewardPointsExpiryDays || 0,
         status: initialStatus,
         paymentStatus: resolvedPaymentStatus,
       });
@@ -6005,6 +6010,8 @@ router.get(
             order.rewardPointsEarned || calcItemsRewardPoints(items),
           rewardPointsRedeemed: order.rewardPointsRedeemed || 0,
           rewardPointsDiscount: order.rewardPointsDiscount || 0,
+          rewardPointsBonus: order.rewardPointsBonus || 0,
+          rewardPointsSpendBonus: order.rewardPointsSpendBonus || 0,
           credited: Boolean(order.rewardPointsCredited),
           items,
         });
@@ -6018,29 +6025,121 @@ router.get(
         (s, o) => s + (o.rewardPointsRedeemed || 0),
         0,
       );
-      const totalEarned = orderRows.reduce(
-        (s, o) => s + (o.rewardPointsEarned || 0),
-        0,
-      );
+      const ledgerSummary = await RewardLedger.aggregate([
+        { $match: { kind: { $nin: ["legacy", "refund"] } } },
+        { $group: {
+          _id: null,
+          totalEarned: { $sum: { $cond: [{ $gt: ["$points", 0] }, "$points", 0] } },
+          totalExpired: { $sum: { $cond: [{ $eq: ["$kind", "expired"] }, { $abs: "$points" }, 0] } },
+        } },
+      ]);
+      const rewardedOrderIds = await RewardLedger.distinct("orderId", {
+        kind: "order", orderId: { $ne: null },
+      });
+      const rewardedOrderIdSet = new Set(rewardedOrderIds.map(String));
+      const legacyOrderEarned = orderRows.reduce((sum, order) =>
+        order.credited && !rewardedOrderIdSet.has(String(order._id))
+          ? sum + (Number(order.rewardPointsEarned) || 0)
+          : sum, 0);
+      const totalEarned = (ledgerSummary[0]?.totalEarned || 0) + legacyOrderEarned;
+      const ledgerRows = await RewardLedger.find({ kind: { $ne: "legacy" } })
+        .sort({ createdAt: -1 }).limit(300).lean();
+      const ledgerUserIds = [...new Set(ledgerRows.map((row) => String(row.userId)))];
+      const ledgerUsers = await User.find({ _id: { $in: ledgerUserIds } })
+        .select("name email").lean();
+      const ledgerUserMap = Object.fromEntries(ledgerUsers.map((user) => [String(user._id), user]));
+      const activity = ledgerRows.map((row) => ({
+        _id: row._id, kind: row.kind, points: row.points, note: row.note,
+        createdAt: row.createdAt, expiresAt: row.expiresAt,
+        user: ledgerUserMap[String(row.userId)] || null,
+      }));
 
+      const rewardProgram = await getRewardProgram();
       res.json({
-        pointsPerTk: POINTS_PER_TK,
+        pointsPerTk: rewardProgram.pointsPerTk || POINTS_PER_TK,
         stats: {
           usersWithBalance: users.length,
           totalBalance,
-          totalBalanceTk: pointsToTk(totalBalance),
+          totalBalanceTk: pointsToTk(totalBalance, rewardProgram.pointsPerTk),
           totalEarned,
+          totalExpired: ledgerSummary[0]?.totalExpired || 0,
           totalRedeemed,
           ordersWithRewards: orderRows.length,
         },
         users,
         orders: orderRows,
+        activity,
       });
     } catch (err) {
       res.status(500).json({ error: "Server error" });
     }
   },
 );
+
+router.get("/rewards/settings", requireAdmin, requirePermission("products.rewards"), async (req, res) => {
+  try {
+    const Setting = (await import("../models/Setting.js")).default;
+    const settings = await Setting.findOne().select("rewardProgram").lean();
+    const rewardProgram = settings?.rewardProgram || {
+      enabled: true, signupBonusPoints: 0, purchaseMode: "product",
+      spendRewardPercent: 0, pointsPerTk: POINTS_PER_TK, expiryDays: 0, quantityRules: [], spendRules: [],
+    };
+    rewardProgram.spendRewardPercent = Math.max(0, Number(
+      rewardProgram.spendRewardPercent ?? rewardProgram.pointsPer100Tk,
+    ) || 0);
+    rewardProgram.quantityRules = Array.isArray(rewardProgram.quantityRules) ? rewardProgram.quantityRules : [];
+    rewardProgram.spendRules = Array.isArray(rewardProgram.spendRules) ? rewardProgram.spendRules : [];
+    rewardProgram.pointsPerTk = Math.max(1, Math.floor(Number(rewardProgram.pointsPerTk) || POINTS_PER_TK));
+    res.json({ rewardProgram });
+  } catch {
+    res.status(500).json({ error: "Could not load reward settings" });
+  }
+});
+
+router.put("/rewards/settings", requireAdmin, requirePermission("products.rewards"), async (req, res) => {
+  try {
+    const input = req.body?.rewardProgram;
+    if (!input || typeof input !== "object")
+      return res.status(400).json({ error: "Reward settings are required" });
+    const quantityRules = (Array.isArray(input.quantityRules) ? input.quantityRules : [])
+      .slice(0, 30)
+      .map((rule) => ({
+        minQuantity: Math.max(1, Math.floor(Number(rule.minQuantity) || 1)),
+        bonusPoints: Math.max(0, Math.floor(Number(rule.bonusPoints) || 0)),
+        productIds: Array.isArray(rule.productIds)
+          ? [...new Set(rule.productIds.map((id) => String(id).trim()).filter((id) => /^[a-f\d]{24}$/i.test(id)))].slice(0, 100)
+          : [],
+      }));
+    const spendRules = (Array.isArray(input.spendRules) ? input.spendRules : [])
+      .slice(0, 30)
+      .map((rule) => ({
+        minSpend: Math.min(100000000, Math.max(0, Number(rule.minSpend) || 0)),
+        bonusPoints: Math.min(1000000, Math.max(0, Math.floor(Number(rule.bonusPoints) || 0))),
+      }));
+    const rewardProgram = {
+      enabled: input.enabled !== false,
+      signupBonusPoints: Math.min(1000000, Math.max(0, Math.floor(Number(input.signupBonusPoints) || 0))),
+      purchaseMode: input.purchaseMode === "spend" ? "spend" : "product",
+      spendRewardPercent: Math.min(100, Math.max(0, Number(
+        input.spendRewardPercent ?? input.pointsPer100Tk,
+      ) || 0)),
+      pointsPerTk: Math.min(1000000, Math.max(1, Math.floor(Number(input.pointsPerTk) || POINTS_PER_TK))),
+      pointsPer100Tk: Math.min(100, Math.max(0, Number(
+        input.spendRewardPercent ?? input.pointsPer100Tk,
+      ) || 0)),
+      expiryDays: Math.min(3650, Math.max(0, Math.floor(Number(input.expiryDays) || 0))),
+      quantityRules,
+      spendRules,
+    };
+    const Setting = (await import("../models/Setting.js")).default;
+    const settings = await Setting.findOneAndUpdate(
+      {}, { $set: { rewardProgram } }, { upsert: true, new: true, setDefaultsOnInsert: true },
+    ).select("rewardProgram").lean();
+    res.json({ ok: true, rewardProgram: settings.rewardProgram });
+  } catch {
+    res.status(500).json({ error: "Could not save reward settings" });
+  }
+});
 
 // PUT /api/admin/orders/:id/pick — pick toggle only assigns/clears the picker
 // (order status is never changed automatically; that stays a manual action)

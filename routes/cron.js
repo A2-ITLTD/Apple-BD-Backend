@@ -118,6 +118,17 @@ router.all("/shipment-sync", async (req, res) => {
   }
 });
 
+router.all("/reward-expiry", async (req, res) => {
+  try {
+    const { expireRewardPoints } = await import("../lib/rewards.js");
+    const result = await expireRewardPoints(null, 2000);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    logger.error({ err }, "Reward points expiry job failed");
+    res.status(500).json({ error: "Reward points expiry failed" });
+  }
+});
+
 // One-off (safe to repeat) optimizer for the local public/uploads images. For
 // hosts where only the running backend can reach the uploads disk (no SSH), this
 // does what scripts/recompressUploads.js does over the wire. Already protected

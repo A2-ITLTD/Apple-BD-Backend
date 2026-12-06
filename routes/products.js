@@ -2,6 +2,7 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import { uploadLimiter, reviewLimiter } from "../lib/rateLimiters.js";
 import Product from "../models/Product.js";
+import Setting from "../models/Setting.js";
 import Barcode from "../models/Barcode.js";
 import multer from "multer";
 import { v2 as cloudinary } from "cloudinary";
@@ -30,6 +31,22 @@ const normalizeBarcodeCode = (value) =>
     .replace(/\s+/g, "");
 
 const router = express.Router();
+
+router.get("/reward-program", async (_req, res) => {
+  try {
+    const settings = await Setting.findOne().select("rewardProgram").lean();
+    res.set("Cache-Control", "no-store");
+    res.json({ rewardProgram: {
+      enabled: settings?.rewardProgram?.enabled !== false,
+      purchaseMode: settings?.rewardProgram?.purchaseMode === "spend" ? "spend" : "product",
+      spendRewardPercent: Math.max(0, Number(
+        settings?.rewardProgram?.spendRewardPercent ?? settings?.rewardProgram?.pointsPer100Tk,
+      ) || 0),
+    } });
+  } catch {
+    res.status(500).json({ error: "Could not load reward settings" });
+  }
+});
 
 // buyingPrice/deliveryCharge/packagingCost are internal cost data — never
 // expose them on public endpoints. Variants are embedded documents, so the

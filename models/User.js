@@ -43,6 +43,9 @@ const UserSchema = new mongoose.Schema({
     },
   ],
   rewardPointsBalance: { type: Number, default: 0 },
+  rewardSignupEligible: { type: Boolean, default: false },
+  rewardPointsAppliedSources: { type: [String], default: [] },
+  rewardPointsAppliedRedemptions: { type: [String], default: [] },
   savedCart: {
     type: {
       items: [{

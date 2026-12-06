@@ -72,6 +72,34 @@ const SettingsSchema = new mongoose.Schema({
   },
   taxPercent: { type: Number, default: 0 },
   lowStockThreshold: { type: Number, default: 5 },
+  rewardProgram: {
+    enabled: { type: Boolean, default: true },
+    signupBonusPoints: { type: Number, default: 0, min: 0 },
+    purchaseMode: { type: String, enum: ["product", "spend"], default: "product" },
+    // Deprecated alias retained so stores with existing values keep the same
+    // rate while the dashboard presents it as a percentage.
+    pointsPer100Tk: { type: Number, min: 0 },
+    spendRewardPercent: { type: Number, min: 0 },
+    pointsPerTk: { type: Number, default: 100, min: 1 },
+    expiryDays: { type: Number, default: 0, min: 0 },
+    quantityRules: {
+      type: [{
+        minQuantity: { type: Number, min: 1, required: true },
+        bonusPoints: { type: Number, min: 0, required: true },
+        productIds: { type: [String], default: [] },
+        _id: false,
+      }],
+      default: [],
+    },
+    spendRules: {
+      type: [{
+        minSpend: { type: Number, min: 0, required: true },
+        bonusPoints: { type: Number, min: 0, required: true },
+        _id: false,
+      }],
+      default: [],
+    },
+  },
   defaultShipping: { type: Number, default: 0 },
   deliveryCharge: {
     insideDhaka: { type: Number, default: 80 },

@@ -31,13 +31,15 @@ import {
 import { applyOrderStatusChange } from "../lib/orderStatus.js";
 import { transitionOrderInventory } from "../lib/inventory.js";
 import {
-  POINTS_PER_TK,
   calcItemsRewardPoints,
   calcLineRewardPoints,
   deductUserRewardPoints,
   refundUserRewardPoints,
   creditOrderRewardPoints,
   resolveRedeemablePoints,
+  getRewardProgram,
+  ensureLegacyRewardLot,
+  expireRewardPoints,
 } from "../lib/rewards.js";
 
 const router = express.Router();
@@ -286,6 +288,11 @@ const resolveAndQuote = async (
   zone = null,
   area = null,
 ) => {
+  const rewardProgram = await getRewardProgram();
+  if (resolvedUserId) {
+    await ensureLegacyRewardLot(resolvedUserId);
+    await expireRewardPoints(resolvedUserId);
+  }
   const productIds = clientItems.map((i) => i.productId).filter(Boolean);
   const dbProducts = await Product.find({ _id: { $in: productIds } }).lean();
   const productMap = Object.fromEntries(
@@ -408,7 +415,11 @@ const resolveAndQuote = async (
       attrGroup: ci.attrGroup || null,
       attrValue: ci.attrValue || null,
       attributes: hasExtraAttrs ? extraAttrs : undefined,
-      rewardPoints: Math.max(0, Number(prod.rewardPoints) || 0),
+      rewardPoints: rewardProgram.enabled
+        ? rewardProgram.purchaseMode === "spend"
+          ? Math.floor(unitPrice * (rewardProgram.spendRewardPercent / 100))
+          : Math.max(0, Number(prod.rewardPoints) || 0)
+        : 0,
       isPreorder: prod.availability === "pre_order",
     });
   }
@@ -545,7 +556,26 @@ const resolveAndQuote = async (
   const shipping = couponGivesFreeShip ? 0 : baseShipping;
   const discount = totalCouponDiscount;
   const prePointsTotal = Math.max(0, subtotal + shipping - discount);
-  const rewardPointsEarned = calcItemsRewardPoints(items);
+  const rewardPointsBonus = rewardProgram.enabled
+    ? rewardProgram.quantityRules.reduce((sum, rule) => {
+        const eligibleQuantity = items.reduce((quantity, item) => {
+          const ids = (rule.productIds || []).map(String);
+          return !ids.length || ids.includes(String(item.productId))
+            ? quantity + item.quantity
+            : quantity;
+        }, 0);
+        return eligibleQuantity >= Number(rule.minQuantity || 1)
+          ? sum + Math.max(0, Number(rule.bonusPoints) || 0)
+          : sum;
+      }, 0)
+    : 0;
+  const rewardPointsSpendBonus = rewardProgram.enabled
+    ? [...rewardProgram.spendRules]
+        .filter((rule) => subtotal >= Math.max(0, Number(rule.minSpend) || 0))
+        .sort((a, b) => Number(b.minSpend) - Number(a.minSpend))
+        .map((rule) => Math.max(0, Number(rule.bonusPoints) || 0))[0] || 0
+    : 0;
+  const rewardPointsEarned = calcItemsRewardPoints(items) + rewardPointsBonus + rewardPointsSpendBonus;
 
   let availablePoints = 0;
   let pointsRedeemed = 0;
@@ -561,6 +591,7 @@ const resolveAndQuote = async (
         pointsToRedeem,
         availablePoints,
         prePointsTotal,
+        rewardProgram.pointsPerTk,
       );
       pointsRedeemed = redeem.pointsRedeemed;
       pointsDiscount = redeem.pointsDiscount;
@@ -594,10 +625,13 @@ const resolveAndQuote = async (
     couponErrors,
     insideDhaka: isDhaka(city),
     rewardPointsEarned,
+    rewardPointsBonus,
+    rewardPointsSpendBonus,
+    rewardPointsExpiryDays: rewardProgram.expiryDays,
     availablePoints,
     pointsRedeemed,
     pointsDiscount,
-    pointsPerTk: POINTS_PER_TK,
+    pointsPerTk: rewardProgram.pointsPerTk,
   };
 };
 
@@ -1015,6 +1049,9 @@ router.post("/", orderLimiter, async (req, res) => {
           discountValue: c.discountValue,
         })) || [],
       rewardPointsEarned: rewardPointsEarned || 0,
+      rewardPointsBonus: quote.rewardPointsBonus || 0,
+      rewardPointsSpendBonus: quote.rewardPointsSpendBonus || 0,
+      rewardPointsExpiryDays: quote.rewardPointsExpiryDays || 0,
       rewardPointsRedeemed: pointsRedeemed || 0,
       rewardPointsDiscount: pointsDiscount || 0,
       status: "pending",
@@ -1039,10 +1076,18 @@ router.post("/", orderLimiter, async (req, res) => {
     });
 
     const inventoryChange = await transitionOrderInventory(order, { items, reserve: true });
+    let rewardPointsDeducted = false;
     try {
+      if (resolvedUserId && pointsRedeemed > 0) {
+        await deductUserRewardPoints(resolvedUserId, pointsRedeemed, String(order._id));
+        rewardPointsDeducted = true;
+      }
       await order.save();
     } catch (saveError) {
       await inventoryChange.rollback();
+      if (rewardPointsDeducted) {
+        await refundUserRewardPoints(resolvedUserId, pointsRedeemed, `checkout-rollback:${order._id}`);
+      }
       throw saveError;
     }
 
@@ -1056,10 +1101,6 @@ router.post("/", orderLimiter, async (req, res) => {
         { userId: resolvedUserId, status: "incomplete" },
         { status: "completed", completedAt: new Date() },
       ).catch(() => {});
-    }
-
-    if (resolvedUserId && pointsRedeemed > 0) {
-      await deductUserRewardPoints(resolvedUserId, pointsRedeemed);
     }
 
     // Track coupon usage
@@ -1877,7 +1918,7 @@ router.patch("/:id/cancel", async (req, res) => {
     }
 
     if (order.userId && order.rewardPointsRedeemed > 0) {
-      await refundUserRewardPoints(order.userId, order.rewardPointsRedeemed);
+      await refundUserRewardPoints(order.userId, order.rewardPointsRedeemed, String(order._id));
     }
 
     sendOrderCancelledEmail(order, { reason, cancelledBy: "customer" }).catch(

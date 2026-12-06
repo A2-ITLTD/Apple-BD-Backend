@@ -2,6 +2,8 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
 import Admin from '../models/Admin.js';
+import Setting from '../models/Setting.js';
+import { grantRewardPoints } from '../lib/rewards.js';
 
 const router = express.Router();
 
@@ -41,7 +43,33 @@ router.post('/firebase-login', async (req, res) => {
       update.image = image;
     }
 
-    const user = await User.findOneAndUpdate({ email }, update, { upsert: true, new: true, setDefaultsOnInsert: true }).populate('tags');
+    const signupSettings = await Setting.findOne().select("rewardProgram").lean();
+    const signupBonus = signupSettings?.rewardProgram?.enabled === false
+      ? 0
+      : Math.max(0, Math.floor(Number(signupSettings?.rewardProgram?.signupBonusPoints) || 0));
+    try {
+      await User.updateOne(
+        { email },
+        { $set: update, $setOnInsert: { rewardPointsBalance: 0, rewardSignupEligible: true } },
+        { upsert: true },
+      );
+    } catch (error) {
+      // Two first sign-ins can race on the unique email index. The request
+      // that lost the insert race should continue as an ordinary sign-in.
+      if (error?.code !== 11000) throw error;
+      await User.updateOne({ email }, { $set: update });
+    }
+    const user = await User.findOne({ email }).populate('tags');
+    if (user.rewardSignupEligible) {
+      if (signupBonus > 0) {
+        await grantRewardPoints(user._id, signupBonus, {
+          kind: "signup",
+          sourceKey: `signup:${user._id}`,
+          note: "New customer signup bonus",
+        });
+      }
+      await User.updateOne({ _id: user._id, rewardSignupEligible: true }, { $set: { rewardSignupEligible: false } });
+    }
 
     const token = createToken(user);
     // SameSite=none + Secure required for cross-origin cookie (Vercel frontend ↔ Render backend)
