@@ -3,6 +3,8 @@ import bcrypt from "bcrypt";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { clearProductsCache, clearProductCache } from "../lib/redis.js";
+import { normalizePhoneDigits } from "../lib/normalizePhone.js";
+import { bustActiveOfferCache } from "../lib/offerPricing.js";
 import { permanentlyDeleteProducts } from "../lib/productCleanup.js";
 import { logActivity, logActivityBulk } from "../lib/activityLog.js";
 import { actorLabel, isHiddenAdmin } from "../lib/attribution.js";
@@ -3186,7 +3188,7 @@ router.put("/users/:id", requireAdmin, requirePermission("customers.manage"), as
     if (typeof name !== "undefined" && String(name || "").trim())
       billingPatch["billingDetails.name"] = String(name).trim();
     if (typeof mobile !== "undefined" && String(mobile || "").trim())
-      billingPatch["billingDetails.phone"] = String(mobile).trim();
+      billingPatch["billingDetails.phone"] = normalizePhoneDigits(mobile).trim();
     if (Object.keys(billingPatch).length) {
       await Order.updateMany(orderFilter, { $set: billingPatch });
     }
@@ -4703,6 +4705,7 @@ router.post("/special-pages", requireAdmin, requireAnyPermission(["content", "ca
       await Product.updateMany({ _id: { $in: ids } }, { $addToSet: { specialPageIds: page._id } });
     }
     clearProductsCache();
+    bustActiveOfferCache();
     res.status(201).json({ ok: true, page });
   } catch (err) {
     if (err?.code === 11000) return res.status(409).json({ error: "A page with this name already exists." });
@@ -4758,6 +4761,7 @@ router.put("/special-pages/:id", requireAdmin, requireAnyPermission(["content", 
       }
     }
     await page.save();
+    bustActiveOfferCache();
     clearProductsCache();
     res.json({ ok: true, page });
   } catch (err) {
@@ -4771,6 +4775,7 @@ router.delete("/special-pages/:id", requireAdmin, requireAnyPermission(["content
     const page = await SpecialPage.findByIdAndDelete(req.params.id);
     if (!page) return res.status(404).json({ error: "Special page not found" });
     await Product.updateMany({ specialPageIds: page._id }, { $pull: { specialPageIds: page._id } });
+    bustActiveOfferCache();
     clearProductsCache();
     res.json({ ok: true });
   } catch {
@@ -5488,7 +5493,7 @@ router.post(
       } = req.body || {};
 
       const name = String(billingDetails.name || "").trim();
-      const phone = String(billingDetails.phone || "").trim();
+      const phone = normalizePhoneDigits(billingDetails.phone).trim();
       const city = String(billingDetails.city || "").trim();
       const zone = String(billingDetails.zone || "").trim();
 
@@ -6505,7 +6510,7 @@ router.put(
             : current.name,
         phone:
           typeof patch.phone !== "undefined"
-            ? String(patch.phone || "").trim()
+            ? normalizePhoneDigits(patch.phone).trim()
             : current.phone,
         email:
           typeof patch.email !== "undefined"

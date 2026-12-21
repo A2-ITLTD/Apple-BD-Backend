@@ -20,6 +20,7 @@ import { applyCourierStatusToOrder } from "../lib/courierStatusMap.js";
 import { requirePermission } from "../lib/permissions.js";
 import { getCourierLabelMap } from "../lib/courierDefaults.js";
 import { getActiveOfferMap } from "../lib/offerPricing.js";
+import { normalizePhoneDigits } from "../lib/normalizePhone.js";
 import {
   findOrderByIdOrSuffix,
   findOrderByTrackingId,
@@ -896,7 +897,7 @@ router.post("/", orderLimiter, async (req, res) => {
           (req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
           req.socket?.remoteAddress ||
           "";
-        const phone = billingDetails.phone?.replace(/\s+/g, "") || "";
+        const phone = normalizePhoneDigits(billingDetails.phone).replace(/\s+/g, "");
         const now = new Date();
 
         // Sync blocklist checks first (no DB round-trips)

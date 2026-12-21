@@ -37,4 +37,8 @@ const SpecialPageSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+SpecialPageSchema.index({ isActive: 1, hasTimer: 1, offerEndAt: 1 });
+SpecialPageSchema.index({ isActive: 1, showOnOffersPage: 1, sortOrder: 1 });
+SpecialPageSchema.index({ "offerItems.productId": 1 });
+
 export default mongoose.models.SpecialPage || mongoose.model("SpecialPage", SpecialPageSchema);

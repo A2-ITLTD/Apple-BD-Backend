@@ -28,4 +28,6 @@ CategorySchema.pre('save', function() {
   }
 });
 
+CategorySchema.index({ isActive: 1, level: 1, order: 1 });
+
 export default mongoose.models.Category || mongoose.model('Category', CategorySchema);
