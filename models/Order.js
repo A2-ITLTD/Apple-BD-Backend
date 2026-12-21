@@ -29,6 +29,7 @@ const BillingSchema = new mongoose.Schema(
   {
     name: String,
     phone: String,
+    secondaryPhone: { type: String, default: "" },
     email: String,
     city: String,
     zone: String,

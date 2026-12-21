@@ -5494,6 +5494,7 @@ router.post(
 
       const name = String(billingDetails.name || "").trim();
       const phone = normalizePhoneDigits(billingDetails.phone).trim();
+      const secondaryPhone = normalizePhoneDigits(billingDetails.secondaryPhone).trim();
       const city = String(billingDetails.city || "").trim();
       const zone = String(billingDetails.zone || "").trim();
 
@@ -5592,6 +5593,7 @@ router.post(
         billingDetails: {
           name,
           phone,
+          secondaryPhone: secondaryPhone || "",
           email: linkedEmail || null,
           city,
           zone,
@@ -6512,6 +6514,10 @@ router.put(
           typeof patch.phone !== "undefined"
             ? normalizePhoneDigits(patch.phone).trim()
             : current.phone,
+        secondaryPhone:
+          typeof patch.secondaryPhone !== "undefined"
+            ? normalizePhoneDigits(patch.secondaryPhone).trim()
+            : current.secondaryPhone || "",
         email:
           typeof patch.email !== "undefined"
             ? String(patch.email || "")
@@ -7121,6 +7127,8 @@ router.post(
         deliveryAreaId,
         deliveryAreaName,
         itemQuantity,
+        recipientPhone,
+        recipientSecondaryPhone,
       } = req.body || {};
       if (!courier) {
         return res.status(400).json({ error: "Courier is required" });
@@ -7136,6 +7144,10 @@ router.post(
         deliveryAreaId,
         deliveryAreaName,
         itemQuantity,
+        recipientPhone: recipientPhone ? normalizePhoneDigits(recipientPhone).trim() : undefined,
+        recipientSecondaryPhone: recipientSecondaryPhone
+          ? normalizePhoneDigits(recipientSecondaryPhone).trim()
+          : undefined,
       });
 
       if (!result.ok) {
@@ -7826,5 +7838,131 @@ router.post("/migrate-cloudinary-folder", requireAdmin, async (req, res) => {
     res.status(500).json({ error: err.message, log });
   }
 });
+
+// --- Media Config (Cloudinary storage usage & image cleanup) ---
+
+// GET /api/admin/media-config/usage — overall Cloudinary storage usage
+router.get(
+  "/media-config/usage",
+  requireAdmin,
+  requireAnyPermission(["system.settings", "content"]),
+  async (_req, res) => {
+    try {
+      ensureCloudinaryConfigured();
+      const usage = await cloudinary.api.usage();
+      res.json({
+        plan: usage.plan || "Free",
+        storage: {
+          usage: usage.storage?.usage || 0,
+          limit: usage.storage?.limit || 0,
+          creditsUsage: usage.storage?.credits_usage || 0,
+          usedPercent: usage.storage?.used_percent || 0,
+        },
+        credits: {
+          usage: usage.credits?.usage || 0,
+          limit: usage.credits?.limit || 0,
+          usedPercent: usage.credits?.used_percent || 0,
+        },
+        bandwidth: {
+          usage: usage.bandwidth?.usage || 0,
+          limit: usage.bandwidth?.limit || 0,
+          usedPercent: usage.bandwidth?.used_percent || 0,
+        },
+        objects: usage.objects?.usage || 0,
+        resources: usage.resources || 0,
+      });
+    } catch (err) {
+      res
+        .status(500)
+        .json({ error: err.message || "Could not load Cloudinary usage." });
+    }
+  },
+);
+
+// GET /api/admin/media-config/folders — list all root folders in Cloudinary
+router.get(
+  "/media-config/folders",
+  requireAdmin,
+  requireAnyPermission(["system.settings", "content"]),
+  async (_req, res) => {
+    try {
+      ensureCloudinaryConfigured();
+      const result = await cloudinary.api.root_folders();
+      const folders = (result.folders || []).map((f) => ({
+        name: f.name,
+        path: f.path,
+      }));
+      res.json({ root: "", folders });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not load folders." });
+    }
+  },
+);
+
+// GET /api/admin/media-config/resources — paginated list of uploaded images
+router.get(
+  "/media-config/resources",
+  requireAdmin,
+  requireAnyPermission(["system.settings", "content"]),
+  async (req, res) => {
+    try {
+      ensureCloudinaryConfigured();
+      const maxResults = Math.min(100, Math.max(12, Number(req.query.limit) || 40));
+      const opts = {
+        resource_type: "image",
+        type: "upload",
+        max_results: maxResults,
+      };
+      if (req.query.nextCursor) opts.next_cursor = String(req.query.nextCursor);
+      const rawPrefix = String(req.query.prefix || "").trim().replace(/^\/+|\/+$/g, "");
+      if (rawPrefix) opts.prefix = `${rawPrefix}/`;
+
+      const result = await cloudinary.api.resources(opts);
+      const resources = (result.resources || []).map((r) => ({
+        publicId: r.public_id,
+        url: r.secure_url || r.url,
+        format: r.format || "",
+        bytes: r.bytes || 0,
+        width: r.width || 0,
+        height: r.height || 0,
+        folder: r.asset_folder || r.folder || (r.public_id.includes("/") ? r.public_id.split("/").slice(0, -1).join("/") : ""),
+        createdAt: r.created_at || null,
+      }));
+      res.json({ resources, nextCursor: result.next_cursor || null });
+    } catch (err) {
+      res
+        .status(500)
+        .json({ error: err.message || "Could not load Cloudinary images." });
+    }
+  },
+);
+
+// DELETE /api/admin/media-config/resource — delete an image directly from Cloudinary
+router.delete(
+  "/media-config/resource",
+  requireAdmin,
+  requireAnyPermission(["system.settings", "content"]),
+  async (req, res) => {
+    try {
+      const publicId = String(req.body?.publicId || req.query?.publicId || "").trim();
+      if (!publicId) {
+        return res.status(400).json({ error: "publicId is required." });
+      }
+      ensureCloudinaryConfigured();
+      const result = await cloudinary.uploader.destroy(publicId, {
+        resource_type: "image",
+        invalidate: true,
+      });
+      if (result.result !== "ok" && result.result !== "not found") {
+        return res.status(500).json({ error: `Cloudinary delete returned: ${result.result}` });
+      }
+      res.json({ ok: true, result: result.result, publicId });
+    } catch (err) {
+      res
+        .status(500)
+        .json({ error: err.message || "Could not delete image from Cloudinary." });
+    }
+  },
+);
 
 export default router;
