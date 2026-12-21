@@ -9,6 +9,11 @@ import { v2 as cloudinary } from "cloudinary";
 import sharp from "sharp";
 import { redisClient, clearProductsCache } from "../lib/redis.js";
 import { getCatMemCache, setCatMemCache } from "../lib/catCache.js";
+import {
+  getActiveOfferMap,
+  applyOfferToProduct,
+  applyOffersToProducts,
+} from "../lib/offerPricing.js";
 
 let cloudinaryConfigured = false;
 const ensureCloudinaryConfigured = () => {
@@ -321,8 +326,9 @@ router.get("/", async (req, res) => {
       Product.countDocuments(filter),
     ]);
 
+    const activeOfferMap = await getActiveOfferMap();
     const payload = {
-      items: items.map(stripBuyingPrice),
+      items: applyOffersToProducts(items.map(stripBuyingPrice), activeOfferMap),
       total,
       page: pageNumber,
       limit: pageSize,
@@ -366,7 +372,7 @@ router.get("/categories", async (req, res) => {
           setCatMemCache(parsed);
           res.setHeader(
             "Cache-Control",
-            "no-store",
+            "public, max-age=60, stale-while-revalidate=300",
           );
           return res.json(parsed);
         }
@@ -411,7 +417,7 @@ router.get("/categories", async (req, res) => {
     }
     res.setHeader(
       "Cache-Control",
-      "no-store",
+      "public, max-age=60, stale-while-revalidate=300",
     );
     res.json(payload);
   } catch (err) {
@@ -569,7 +575,10 @@ router.get("/batch", async (req, res) => {
         "_id title price compareAtPrice images availability inventory slug variants freeShipping allowCoupons",
       )
       .lean();
-    res.json({ products: products.map(stripBuyingPrice) });
+    const activeOfferMap = await getActiveOfferMap();
+    res.json({
+      products: applyOffersToProducts(products.map(stripBuyingPrice), activeOfferMap),
+    });
   } catch (err) {
     res.status(500).json({ error: "Server error" });
   }
@@ -585,7 +594,12 @@ router.get("/:id", async (req, res) => {
     if (redisClient?.isReady) {
       try {
         const cached = await redisClient.get(prodCacheKey);
-        if (cached) return res.json({ product: JSON.parse(cached) });
+        if (cached) {
+          const activeOfferMap = await getActiveOfferMap();
+          return res.json({
+            product: applyOfferToProduct(JSON.parse(cached), activeOfferMap),
+          });
+        }
       } catch {
         // ignore cache errors
       }
@@ -602,7 +616,7 @@ router.get("/:id", async (req, res) => {
       .lean();
     if (!prod) return res.status(404).json({ error: "Not found" });
     const safeProd = stripBuyingPrice(prod);
-    // cache product detail for a bit longer
+    // cache product detail for a bit longer (base price only; live offer is applied on read)
     if (redisClient?.isReady) {
       redisClient
         .setEx(
@@ -612,7 +626,8 @@ router.get("/:id", async (req, res) => {
         )
         .catch(() => {});
     }
-    res.json({ product: safeProd });
+    const activeOfferMap = await getActiveOfferMap();
+    res.json({ product: applyOfferToProduct(safeProd, activeOfferMap) });
   } catch (err) {
     res.status(500).json({ error: "Server error" });
   }

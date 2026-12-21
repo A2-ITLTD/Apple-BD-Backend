@@ -22,6 +22,8 @@
 
 # locally-stored user/admin uploads (served from /uploads) — never commit media
 /public/uploads/
+# resized webp variants generated on demand by lib/imageVariant.js
+/public/.uploads-cache/
 
 # misc
 .DS_Store

@@ -51,6 +51,7 @@ import { syncActiveShipments } from "./lib/shipmentTracking.js";
 import { seedDefaultsIfEmpty } from "./lib/courierDefaults.js";
 import { generalLimiter } from "./lib/rateLimiters.js";
 import { UPLOADS_ROOT } from "./lib/assetStore.js";
+import { imageVariantMiddleware } from "./lib/imageVariant.js";
 import logger from "./lib/logger.js";
 import { sendAbandonedCartEmail } from "./lib/mailer.js";
 import { redisClient } from "./lib/redis.js";
@@ -115,6 +116,9 @@ app.use(
 // Serve locally-uploaded media. Files are written under public/uploads with
 // unique (uuid) names, so they're safe to cache aggressively and never change.
 // Mounted before the rate limiter so image requests are never throttled.
+app.use("/uploads", (req, res, next) =>
+  imageVariantMiddleware(req, res, next),
+);
 app.use(
   "/uploads",
   express.static(UPLOADS_ROOT, {
@@ -136,6 +140,48 @@ app.use(cookieParser());
 app.use((req, res, next) => {
   if (req.path.startsWith("/api/admin")) return next();
   return generalLimiter(req, res, next);
+});
+
+// Cacheable public storefront config/content endpoints. Without this, browsers
+// can't reuse these JSON responses between page loads (and Lighthouse flags
+// inefficient cache lifetimes / repeated round-trips). Admin-only mutations
+// clear/publish live data; a short public TTL keeps admin edits visible quickly.
+const STOREFRONT_PUBLIC_PATHS = [
+  "/api/banners",
+  "/api/featured",
+  "/api/featured-showcase",
+  "/api/category-showcase",
+  "/api/homepage-layout",
+  "/api/promo-strip",
+  "/api/promo-panels",
+  "/api/testimonials",
+  "/api/payment-methods",
+  "/api/deal-of-day",
+  "/api/store-hero",
+  "/api/typographic-hero",
+  "/api/promo-banner",
+  "/api/product-detail-poster",
+  "/api/popup",
+  "/api/discounts",
+  "/api/occasions",
+  "/api/homepage",
+  "/api/admin/top-banner",
+  "/api/admin/tracking-config",
+  "/api/admin/custom-code",
+];
+app.use((req, res, next) => {
+  if (req.method !== "GET") return next();
+  const path = req.path.replace(/\/+$/, "");
+  const isPublicContent = STOREFRONT_PUBLIC_PATHS.some(
+    (p) => path === p || path.startsWith(`${p}/`),
+  );
+  if (isPublicContent && !res.getHeader("Cache-Control")) {
+    res.setHeader(
+      "Cache-Control",
+      "public, max-age=60, stale-while-revalidate=300",
+    );
+  }
+  next();
 });
 
 const PORT = process.env.PORT || 5000;
@@ -746,7 +792,6 @@ app.get("/api/featured-showcase", async (req, res) => {
     const resolved = (await Promise.all(tabs.map(resolveTab))).filter(Boolean);
     if (!resolved.length) return res.json({ showcase: null });
 
-    res.setHeader("Cache-Control", "no-store");
     res.json({
       showcase: {
         title: cfg.title || "Featured Products",

@@ -2,6 +2,7 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import Admin from "../models/Admin.js";
 import Product from "../models/Product.js";
+import Category from "../models/Category.js";
 import { v2 as cloudinary } from "cloudinary";
 import { redisClient } from "../lib/redis.js";
 import { bustCatMemCache } from "../lib/catCache.js";
@@ -110,7 +111,7 @@ router.post("/", requireAdmin, async (req, res) => {
       parent: parentId || undefined,
       level,
       order: 0,
-      isActive: true,
+      isActive: typeof req.body?.isActive === "boolean" ? req.body.isActive : true,
     });
 
     if (typeof description === "string") cat.description = description.trim();
@@ -120,6 +121,36 @@ router.post("/", requireAdmin, async (req, res) => {
     await cat.save();
     bustCatCache();
     res.json({ ok: true, category: cat });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Bulk reorder categories (updates `order` for each id provided)
+router.put("/reorder", requireAdmin, async (req, res) => {
+  try {
+    if (req.admin.role !== "admin" && req.admin.role !== "moderator") {
+      return res
+        .status(403)
+        .json({ error: "Admin or moderator access required" });
+    }
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      return res.status(400).json({ error: "items array is required" });
+    }
+    const ops = items
+      .filter((i) => i && i.id && Number.isFinite(Number(i.order)))
+      .map((i) => ({
+        updateOne: {
+          filter: { _id: i.id },
+          update: { $set: { order: Number(i.order) } },
+        },
+      }));
+    if (ops.length > 0) {
+      await Category.bulkWrite(ops);
+      bustCatCache();
+    }
+    res.json({ ok: true, updated: ops.length });
   } catch (err) {
     res.status(500).json({ error: "Server error" });
   }

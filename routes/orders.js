@@ -19,6 +19,7 @@ import { syncOrderShipment } from "../lib/shipmentTracking.js";
 import { applyCourierStatusToOrder } from "../lib/courierStatusMap.js";
 import { requirePermission } from "../lib/permissions.js";
 import { getCourierLabelMap } from "../lib/courierDefaults.js";
+import { getActiveOfferMap } from "../lib/offerPricing.js";
 import {
   findOrderByIdOrSuffix,
   findOrderByTrackingId,
@@ -295,6 +296,7 @@ const resolveAndQuote = async (
   }
   const productIds = clientItems.map((i) => i.productId).filter(Boolean);
   const dbProducts = await Product.find({ _id: { $in: productIds } }).lean();
+  const activeOfferMap = await getActiveOfferMap();
   const productMap = Object.fromEntries(
     dbProducts.map((p) => [p._id.toString(), p]),
   );
@@ -400,6 +402,12 @@ const resolveAndQuote = async (
       err.status = 400;
       err.code = "variant_required";
       throw err;
+    }
+
+    // Apply live timed offer price (server-verified; never trusts client price)
+    const activeOffer = activeOfferMap.get(prod._id.toString());
+    if (activeOffer && Number.isFinite(activeOffer.offerPrice) && activeOffer.offerPrice < unitPrice) {
+      unitPrice = activeOffer.offerPrice;
     }
 
     items.push({

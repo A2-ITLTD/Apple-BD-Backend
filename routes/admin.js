@@ -1534,8 +1534,11 @@ router.post(
         }
       }
 
+      const offerPricesMap = payload.specialPageOfferPrices;
+      delete payload.specialPageOfferPrices;
       const p = new Product(payload);
       await p.save();
+      await syncProductSpecialPageOffers(p._id, offerPricesMap, p.specialPageIds);
       clearProductsCache();
       if (nextBarcode) {
         try {
@@ -1748,11 +1751,16 @@ router.put(
       }
 
       // Apply updates and return updated product
+      const offerPricesMap = updates.specialPageOfferPrices;
+      delete updates.specialPageOfferPrices;
       const p = await Product.findByIdAndUpdate(req.params.id, updates, {
         new: true,
         runValidators: true,
       });
       if (!p) return res.status(404).json({ error: "Not found" });
+      if (offerPricesMap !== undefined || updates.specialPageIds !== undefined) {
+        await syncProductSpecialPageOffers(p._id, offerPricesMap, p.specialPageIds);
+      }
       clearProductsCache();
       clearProductCache(req.params.id);
       if (nextBarcode) {
@@ -4563,9 +4571,110 @@ const makeSpecialPageSlug = (value) =>
     .replace(/^-+|-+$/g, "")
     .slice(0, 90);
 
+// Sync a product's per-page offer prices (from Product Create/Edit) into
+// SpecialPage.offerItems without ever modifying Product.price.
+async function syncProductSpecialPageOffers(productId, offerPricesMap, specialPageIds) {
+  try {
+    const pid = String(productId);
+    const selectedSet = new Set(
+      (Array.isArray(specialPageIds) ? specialPageIds : []).map((id) =>
+        String(id?._id || id),
+      ),
+    );
+
+    if (offerPricesMap && typeof offerPricesMap === "object") {
+      for (const [pageId, rawPrice] of Object.entries(offerPricesMap)) {
+        if (!pageId) continue;
+        const price = Number(rawPrice);
+        const shouldHaveOffer =
+          selectedSet.has(String(pageId)) &&
+          rawPrice !== "" &&
+          rawPrice !== null &&
+          rawPrice !== undefined &&
+          Number.isFinite(price) &&
+          price >= 0;
+
+        if (shouldHaveOffer) {
+          await SpecialPage.updateOne(
+            { _id: pageId },
+            { $pull: { offerItems: { productId: pid } } },
+          );
+          await SpecialPage.updateOne(
+            { _id: pageId },
+            { $push: { offerItems: { productId: pid, offerPrice: price } } },
+          );
+        } else {
+          await SpecialPage.updateOne(
+            { _id: pageId },
+            { $pull: { offerItems: { productId: pid } } },
+          );
+        }
+      }
+    }
+
+    // If a product was unchecked from a timed page, remove its offer item there
+    await SpecialPage.updateMany(
+      {
+        _id: { $nin: [...selectedSet] },
+        "offerItems.productId": pid,
+      },
+      { $pull: { offerItems: { productId: pid } } },
+    );
+  } catch (err) {
+    console.warn("syncProductSpecialPageOffers failed:", err?.message || err);
+  }
+}
+
+// Normalize and validate timer/offer fields for a SpecialPage payload.
+function parseSpecialPageOfferPayload(body = {}) {
+  const hasTimer = Boolean(body.hasTimer);
+  const showOnOffersPage = body.showOnOffersPage !== false;
+  const showOfferBadge = body.showOfferBadge !== false;
+  const sortOrder = Number.isFinite(Number(body.sortOrder)) ? Number(body.sortOrder) : 0;
+
+  let offerStartAt = null;
+  let offerEndAt = null;
+  if (hasTimer) {
+    if (body.offerStartAt) {
+      const s = new Date(body.offerStartAt);
+      if (Number.isNaN(s.getTime())) return { error: "Invalid offer start date." };
+      offerStartAt = s;
+    }
+    if (!body.offerEndAt) {
+      return { error: "Offer end date/time is required when timer is enabled." };
+    }
+    const e = new Date(body.offerEndAt);
+    if (Number.isNaN(e.getTime())) return { error: "Invalid offer end date." };
+    offerEndAt = e;
+    if (offerStartAt && offerEndAt <= offerStartAt) {
+      return { error: "Offer end date/time must be after the start date/time." };
+    }
+  }
+
+  let offerItems = [];
+  if (Array.isArray(body.offerItems)) {
+    const seen = new Set();
+    for (const item of body.offerItems) {
+      const pid = String(item?.productId || "").trim();
+      const price = Number(item?.offerPrice);
+      if (!pid || seen.has(pid)) continue;
+      if (!Number.isFinite(price) || price < 0) {
+        return { error: "Each offer product must have a valid offer price." };
+      }
+      seen.add(pid);
+      offerItems.push({ productId: pid, offerPrice: price });
+    }
+  }
+
+  return { hasTimer, offerStartAt, offerEndAt, showOnOffersPage, showOfferBadge, sortOrder, offerItems };
+}
+
 router.get("/special-pages", requireAdmin, requireAnyPermission(["content", "catalog"]), async (_req, res) => {
   try {
-    const items = await SpecialPage.find().sort({ createdAt: -1 }).lean();
+    const items = await SpecialPage.find()
+      .populate("offerItems.productId", "title price compareAtPrice images slug status")
+      .sort({ sortOrder: 1, createdAt: -1 })
+      .lean();
     res.json({ items });
   } catch {
     res.status(500).json({ error: "Could not load special pages" });
@@ -4578,13 +4687,22 @@ router.post("/special-pages", requireAdmin, requireAnyPermission(["content", "ca
     const slug = makeSpecialPageSlug(name);
     if (!name || !slug) return res.status(400).json({ error: "Enter a page name using letters or numbers." });
     if (await SpecialPage.exists({ slug })) return res.status(409).json({ error: "A page with this name already exists." });
+    const offerData = parseSpecialPageOfferPayload(req.body);
+    if (offerData.error) return res.status(400).json({ error: offerData.error });
     const page = await SpecialPage.create({
       name,
       slug,
       description: String(req.body?.description || "").trim(),
       banner: req.body?.banner || {},
+      cardImage: req.body?.cardImage || {},
       isActive: req.body?.isActive !== false,
+      ...offerData,
     });
+    if (offerData.offerItems.length > 0) {
+      const ids = offerData.offerItems.map((i) => i.productId);
+      await Product.updateMany({ _id: { $in: ids } }, { $addToSet: { specialPageIds: page._id } });
+    }
+    clearProductsCache();
     res.status(201).json({ ok: true, page });
   } catch (err) {
     if (err?.code === 11000) return res.status(409).json({ error: "A page with this name already exists." });
@@ -4606,8 +4724,41 @@ router.put("/special-pages/:id", requireAdmin, requireAnyPermission(["content", 
     }
     if (req.body?.description !== undefined) page.description = String(req.body.description || "").trim();
     if (req.body?.banner !== undefined) page.banner = req.body.banner || {};
+    if (req.body?.cardImage !== undefined) page.cardImage = req.body.cardImage || {};
     if (typeof req.body?.isActive === "boolean") page.isActive = req.body.isActive;
+    const offerFieldsProvided =
+      req.body?.hasTimer !== undefined ||
+      req.body?.offerStartAt !== undefined ||
+      req.body?.offerEndAt !== undefined ||
+      req.body?.showOnOffersPage !== undefined ||
+      req.body?.showOfferBadge !== undefined ||
+      req.body?.sortOrder !== undefined ||
+      req.body?.offerItems !== undefined;
+    if (offerFieldsProvided) {
+      const offerData = parseSpecialPageOfferPayload({
+        hasTimer: req.body.hasTimer ?? page.hasTimer,
+        offerStartAt: req.body.offerStartAt !== undefined ? req.body.offerStartAt : page.offerStartAt,
+        offerEndAt: req.body.offerEndAt !== undefined ? req.body.offerEndAt : page.offerEndAt,
+        showOnOffersPage: req.body.showOnOffersPage ?? page.showOnOffersPage,
+        showOfferBadge: req.body.showOfferBadge ?? page.showOfferBadge,
+        sortOrder: req.body.sortOrder ?? page.sortOrder,
+        offerItems: req.body.offerItems !== undefined ? req.body.offerItems : page.offerItems,
+      });
+      if (offerData.error) return res.status(400).json({ error: offerData.error });
+      page.hasTimer = offerData.hasTimer;
+      page.offerStartAt = offerData.offerStartAt;
+      page.offerEndAt = offerData.offerEndAt;
+      page.showOnOffersPage = offerData.showOnOffersPage;
+      page.showOfferBadge = offerData.showOfferBadge;
+      page.sortOrder = offerData.sortOrder;
+      page.offerItems = offerData.offerItems;
+      if (offerData.offerItems.length > 0) {
+        const ids = offerData.offerItems.map((i) => i.productId);
+        await Product.updateMany({ _id: { $in: ids } }, { $addToSet: { specialPageIds: page._id } });
+      }
+    }
     await page.save();
+    clearProductsCache();
     res.json({ ok: true, page });
   } catch (err) {
     if (err?.code === 11000) return res.status(409).json({ error: "A page with this name already exists." });
@@ -6389,7 +6540,10 @@ router.put(
       }
 
       order.billingDetails = nextBilling;
-      order.userEmail = nextBilling.email || order.userEmail || null;
+      order.userEmail =
+        typeof patch.email !== "undefined"
+          ? nextBilling.email || null
+          : order.userEmail || null;
       recordOrderEditor(order, req.admin);
       order.updatedAt = new Date();
       await order.save();
