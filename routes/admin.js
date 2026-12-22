@@ -7112,6 +7112,51 @@ router.delete(
   },
 );
 
+// PUT /api/admin/orders/:id/link-courier — link an existing courier consignment/tracking ID
+router.put(
+  "/orders/:id/link-courier",
+  requireAdmin,
+  requirePermission("orders"),
+  async (req, res) => {
+    try {
+      const courier = String(req.body?.courier || "pathao").trim().toLowerCase();
+      const trackingId = String(req.body?.trackingId || "").trim();
+      if (!trackingId) {
+        return res.status(400).json({ error: "Consignment / Tracking ID is required." });
+      }
+      if (!["pathao", "steadfast", "redx"].includes(courier)) {
+        return res.status(400).json({ error: "Invalid courier. Use pathao, steadfast, or redx." });
+      }
+
+      const order = await Order.findById(req.params.id);
+      if (!order) return res.status(404).json({ error: "Order not found" });
+
+      if (!order.shipment) order.shipment = { trackingEvents: [] };
+      order.shipment.courier = courier;
+      order.shipment.trackingId = trackingId;
+      order.shipment.bookingSource = "manual";
+      order.shipment.bookedAt = order.shipment.bookedAt || new Date();
+      order.shipment.handedToCourierAt = order.shipment.handedToCourierAt || new Date();
+      order.shipment.courierStatus = order.shipment.courierStatus || "Linked";
+      order.updatedAt = new Date();
+      await order.save();
+
+      try {
+        const syncResult = await syncOrderShipment(order, { force: true });
+        if (syncResult.ok && syncResult.order) {
+          return res.json(syncResult.order);
+        }
+      } catch {
+        // sync failed; still return linked order
+      }
+
+      res.json(order);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not link tracking ID." });
+    }
+  },
+);
+
 // POST /api/admin/orders/:id/book-courier — create parcel via courier API
 router.post(
   "/orders/:id/book-courier",
