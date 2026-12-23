@@ -530,6 +530,14 @@ const SettingsSchema = new mongoose.Schema({
       default: undefined, // undefined => storefront falls back to default tabs
     },
   },
+  maintenanceMode: {
+    enabled: { type: Boolean, default: false },
+    message: {
+      type: String,
+      default: "We are currently performing scheduled maintenance. Please check back soon.",
+    },
+    endsAt: { type: Date, default: null },
+  },
   updatedAt: { type: Date, default: Date.now },
 });
 

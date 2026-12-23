@@ -665,6 +665,29 @@ app.get("/api/typographic-hero", async (req, res) => {
 // Public: thin promotional strip shown in the homepage slot that previously
 // held Store Hero. Direct-image only. Returns null when disabled/unset so the
 // storefront renders nothing.
+app.get("/api/maintenance", async (_req, res) => {
+  try {
+    const Setting = (await import("./models/Setting.js")).default;
+    const doc = await Setting.findOne().select("maintenanceMode").lean();
+    const mm = doc?.maintenanceMode || {};
+    const endsAt = mm.endsAt || null;
+    const now = new Date();
+    // Auto-disable once optional timer expires
+    const active = Boolean(mm.enabled) && (!endsAt || new Date(endsAt).getTime() > now.getTime());
+    res.set("Cache-Control", "no-store");
+    res.json({
+      enabled: active,
+      message:
+        mm.message ||
+        "We are currently performing scheduled maintenance. Please check back soon.",
+      endsAt,
+      serverTime: now.toISOString(),
+    });
+  } catch {
+    res.json({ enabled: false, message: "", endsAt: null, serverTime: new Date().toISOString() });
+  }
+});
+
 app.get("/api/promo-banner", async (req, res) => {
   try {
     const { default: Setting } = await import("./models/Setting.js");

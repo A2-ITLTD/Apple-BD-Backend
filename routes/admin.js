@@ -8010,4 +8010,64 @@ router.delete(
   },
 );
 
+// --- Developer Box (Maintenance Mode) ---
+
+// GET /api/admin/developer-box
+router.get(
+  "/developer-box",
+  requireAdmin,
+  requireAnyPermission(["system.settings"]),
+  async (_req, res) => {
+    try {
+      const Setting = (await import("../models/Setting.js")).default;
+      const doc = await Setting.findOne().select("maintenanceMode").lean();
+      res.json({
+        maintenanceMode: {
+          enabled: Boolean(doc?.maintenanceMode?.enabled),
+          message:
+            doc?.maintenanceMode?.message ||
+            "We are currently performing scheduled maintenance. Please check back soon.",
+          endsAt: doc?.maintenanceMode?.endsAt || null,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not load Developer Box settings." });
+    }
+  },
+);
+
+// PUT /api/admin/developer-box
+router.put(
+  "/developer-box",
+  requireAdmin,
+  requireAnyPermission(["system.settings"]),
+  async (req, res) => {
+    try {
+      const Setting = (await import("../models/Setting.js")).default;
+      const enabled = Boolean(req.body?.enabled);
+      const message = String(
+        req.body?.message ||
+          "We are currently performing scheduled maintenance. Please check back soon.",
+      ).trim();
+      let endsAt = null;
+      if (req.body?.endsAt) {
+        const d = new Date(req.body.endsAt);
+        if (Number.isNaN(d.getTime())) {
+          return res.status(400).json({ error: "Invalid end date/time." });
+        }
+        endsAt = d;
+      }
+
+      let doc = await Setting.findOne();
+      if (!doc) doc = new Setting();
+      doc.maintenanceMode = { enabled, message, endsAt };
+      await doc.save();
+
+      res.json({ ok: true, maintenanceMode: doc.maintenanceMode });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not save Developer Box settings." });
+    }
+  },
+);
+
 export default router;
