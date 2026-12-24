@@ -5,6 +5,7 @@ import jwt from "jsonwebtoken";
 import { clearProductsCache, clearProductCache } from "../lib/redis.js";
 import { normalizePhoneDigits } from "../lib/normalizePhone.js";
 import { bustActiveOfferCache } from "../lib/offerPricing.js";
+import { authLimiter, mailLimiter } from "../lib/rateLimiters.js";
 import { permanentlyDeleteProducts } from "../lib/productCleanup.js";
 import { logActivity, logActivityBulk } from "../lib/activityLog.js";
 import { actorLabel, isHiddenAdmin } from "../lib/attribution.js";
@@ -213,7 +214,7 @@ const requireAdmin = async (req, res, next) => {
 
 // Admin / Moderator registration endpoint has been superseded by manual seeding.
 // Keeping route for compatibility, but reject all requests to prevent self-registration.
-router.post("/register", async (req, res) => {
+router.post("/register", authLimiter, async (req, res) => {
   return res.status(403).json({
     error:
       "Admin registration is disabled. Please contact an existing administrator.",
@@ -222,7 +223,7 @@ router.post("/register", async (req, res) => {
 
 // Check if email already exists as admin (same email can be user + admin)
 // still available even though registration is off
-router.post("/check-email", async (req, res) => {
+router.post("/check-email", authLimiter, async (req, res) => {
   try {
     const { email } = req.body;
     if (!email) return res.status(400).json({ error: "Email is required" });
@@ -2280,7 +2281,7 @@ router.delete(
 );
 
 // Admin login
-router.post("/login", async (req, res) => {
+router.post("/login", authLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password)
@@ -3335,7 +3336,7 @@ router.get(
 );
 
 // Admin forgot password
-router.post("/forgot", async (req, res) => {
+router.post("/forgot", mailLimiter, async (req, res) => {
   try {
     const { email } = req.body;
     if (!email) return res.status(400).json({ error: "Missing fields" });
@@ -3365,7 +3366,7 @@ router.post("/forgot", async (req, res) => {
   }
 });
 
-router.post("/reset", async (req, res) => {
+router.post("/reset", authLimiter, async (req, res) => {
   try {
     const { token, newPassword } = req.body;
     if (!token || !newPassword)
@@ -8006,6 +8007,139 @@ router.delete(
       res
         .status(500)
         .json({ error: err.message || "Could not delete image from Cloudinary." });
+    }
+  },
+);
+
+// GET /api/admin/couriers/saved-tiers — return all saved customer risk tiers from MongoDB
+// (Zero courier API calls — reads directly from customercourierscores collection.)
+router.get(
+  "/couriers/saved-tiers",
+  requireAdmin,
+  requirePermission("orders"),
+  async (_req, res) => {
+    try {
+      const CustomerCourierScore = (
+        await import("../models/CustomerCourierScore.js")
+      ).default;
+      const docs = await CustomerCourierScore.find()
+        .select("phone tierKey tierLabel successRate updatedAt")
+        .lean();
+      const tiers = {};
+      for (const d of docs) {
+        if (d.phone && d.tierKey) {
+          tiers[d.phone] = {
+            tierKey: d.tierKey,
+            tierLabel: d.tierLabel || "New Customer",
+            successRate: Number(d.successRate) || 0,
+            updatedAt: d.updatedAt || null,
+          };
+        }
+      }
+      res.json({ tiers });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not load saved tiers." });
+    }
+  },
+);
+
+// --- Security Panel (Blocked/Honeypot/Rate-Limit Events & IP Tracker) ---
+
+// GET /api/admin/security/events — list security events (honeypot, rate_limit, etc.)
+router.get(
+  "/security/events",
+  requireAdmin,
+  requireAnyPermission(["system.settings"]),
+  async (req, res) => {
+    try {
+      const SecurityEvent = (await import("../models/SecurityEvent.js")).default;
+      const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 100));
+      const filter = {};
+      if (req.query.type && req.query.type !== "all") filter.type = String(req.query.type);
+      if (req.query.q) {
+        const q = String(req.query.q).trim();
+        filter.$or = [
+          { ip: { $regex: q, $options: "i" } },
+          { route: { $regex: q, $options: "i" } },
+          { reason: { $regex: q, $options: "i" } },
+          { country: { $regex: q, $options: "i" } },
+        ];
+      }
+      const items = await SecurityEvent.find(filter)
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .lean();
+      res.json({ items });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not load security events." });
+    }
+  },
+);
+
+// PUT /api/admin/security/events/:id/status — toggle blocked/allowed
+router.put(
+  "/security/events/:id/status",
+  requireAdmin,
+  requireAnyPermission(["system.settings"]),
+  async (req, res) => {
+    try {
+      const SecurityEvent = (await import("../models/SecurityEvent.js")).default;
+      const status = req.body?.status === "allowed" ? "allowed" : "blocked";
+      const doc = await SecurityEvent.findByIdAndUpdate(
+        req.params.id,
+        { $set: { status } },
+        { new: true },
+      ).lean();
+      if (!doc) return res.status(404).json({ error: "Event not found." });
+      res.json({ ok: true, item: doc });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not update status." });
+    }
+  },
+);
+
+// DELETE /api/admin/security/events/:id
+router.delete(
+  "/security/events/:id",
+  requireAdmin,
+  requireAnyPermission(["system.settings"]),
+  async (req, res) => {
+    try {
+      const SecurityEvent = (await import("../models/SecurityEvent.js")).default;
+      await SecurityEvent.findByIdAndDelete(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not delete event." });
+    }
+  },
+);
+
+// GET /api/admin/security/visitors — IP tracker list
+router.get(
+  "/security/visitors",
+  requireAdmin,
+  requireAnyPermission(["system.settings"]),
+  async (req, res) => {
+    try {
+      const VisitorTrack = (await import("../models/VisitorTrack.js")).default;
+      const limit = Math.min(1000, Math.max(10, Number(req.query.limit) || 200));
+      const filter = {};
+      if (req.query.q) {
+        const q = String(req.query.q).trim();
+        filter.$or = [
+          { ip: { $regex: q, $options: "i" } },
+          { country: { $regex: q, $options: "i" } },
+          { city: { $regex: q, $options: "i" } },
+          { lastPath: { $regex: q, $options: "i" } },
+        ];
+      }
+      const items = await VisitorTrack.find(filter)
+        .sort({ lastSeenAt: -1 })
+        .limit(limit)
+        .lean();
+      res.json({ items });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not load visitor logs." });
     }
   },
 );

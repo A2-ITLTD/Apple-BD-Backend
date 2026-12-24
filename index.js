@@ -665,6 +665,21 @@ app.get("/api/typographic-hero", async (req, res) => {
 // Public: thin promotional strip shown in the homepage slot that previously
 // held Store Hero. Direct-image only. Returns null when disabled/unset so the
 // storefront renders nothing.
+app.post("/api/track-visit", async (req, res) => {
+  try {
+    const { trackVisitor } = await import("./lib/securityLogger.js");
+    trackVisitor(req, {
+      path: req.body?.path || "/",
+      seconds: Number(req.body?.seconds) || 0,
+      action: req.body?.action || "visit",
+      isOrder: Boolean(req.body?.isOrder),
+    });
+  } catch {
+    // ignore tracking errors
+  }
+  res.json({ ok: true });
+});
+
 app.get("/api/maintenance", async (_req, res) => {
   try {
     const Setting = (await import("./models/Setting.js")).default;

@@ -4,6 +4,7 @@ import User from '../models/User.js';
 import Admin from '../models/Admin.js';
 import Setting from '../models/Setting.js';
 import { grantRewardPoints } from '../lib/rewards.js';
+import { authLimiter } from '../lib/rateLimiters.js';
 
 const router = express.Router();
 
@@ -18,7 +19,7 @@ router.get('/ping', (req, res) => {
 });
 
 // Firebase (client) provides user info after sign-in (google or email)
-router.post('/firebase-login', async (req, res) => {
+router.post('/firebase-login', authLimiter, async (req, res) => {
   try {
     const { email, name, image, provider } = req.body || {};
     if (!email) return res.status(400).json({ error: 'Email is required' });

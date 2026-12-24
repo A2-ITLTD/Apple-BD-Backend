@@ -1,9 +1,16 @@
 import express from "express";
 import { sendContactEmail } from "../lib/mailer.js";
+import { mailLimiter } from "../lib/rateLimiters.js";
+import { logSecurityEvent } from "../lib/securityLogger.js";
 
 const router = express.Router();
 
-router.post("/", async (req, res) => {
+router.post("/", mailLimiter, async (req, res) => {
+  // Silent honeypot trap: automated bots fill hidden `website` fields
+  if (req.body?.website) {
+    logSecurityEvent(req, { type: "honeypot", reason: "Filled hidden website field on contact form" });
+    return res.json({ success: true });
+  }
   const { name, email, message } = req.body || {};
 
   if (!name?.trim() || !email?.trim() || !message?.trim()) {
