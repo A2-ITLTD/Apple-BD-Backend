@@ -680,6 +680,89 @@ app.post("/api/track-visit", async (req, res) => {
   res.json({ ok: true });
 });
 
+function escapeHtmlMeta(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+// Live Open Graph / Twitter Card HTML for social link-preview crawlers
+// (WhatsApp, Facebook, Messenger, Telegram, X, Discord, etc.) on static hosting.
+app.get("/api/og/product/:id", async (req, res) => {
+  const SITE_URL = (process.env.FRONTEND_ORIGIN || "https://applebd.com").replace(/\/+$/, "");
+  const PUBLIC_BASE = (process.env.PUBLIC_UPLOAD_BASE || "https://api.applebd.com").replace(/\/+$/, "");
+  const id = String(req.params.id || "").trim();
+  const productUrl = `${SITE_URL}/product/${encodeURIComponent(id)}`;
+
+  let title = "AppleBD — Gadgets & Electronics";
+  let description = "Buy genuine gadgets and electronics at AppleBD. Best price, fast delivery across Bangladesh.";
+  let image = `${SITE_URL}/mainLogo.png`;
+
+  try {
+    const Product = (await import("./models/Product.js")).default;
+    const mongooseMod = (await import("mongoose")).default;
+    const query = mongooseMod.Types.ObjectId.isValid(id)
+      ? { _id: id, deletedAt: null }
+      : { slug: id, deletedAt: null };
+    const product = await Product.findOne(query)
+      .select("title description price seo images slug")
+      .lean();
+
+    if (product) {
+      title = product?.seo?.title || product?.title || title;
+      const rawDesc =
+        product?.seo?.description ||
+        (typeof product?.description === "string"
+          ? product.description.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 160)
+          : "");
+      description =
+        rawDesc ||
+        `Buy ${product.title}${product.price ? ` at ৳${Number(product.price).toLocaleString()}` : ""} from AppleBD.`;
+      const firstImg = product?.images?.[0]?.url || "";
+      if (firstImg) {
+        image = /^https?:\/\//i.test(firstImg)
+          ? firstImg
+          : `${PUBLIC_BASE}${firstImg.startsWith("/") ? "" : "/"}${firstImg}`;
+      }
+    }
+  } catch {
+    // fall back to default site OG meta
+  }
+
+  const safeTitle = escapeHtmlMeta(title);
+  const safeDesc = escapeHtmlMeta(description);
+  const safeImg = escapeHtmlMeta(image);
+  const safeUrl = escapeHtmlMeta(productUrl);
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=300");
+  res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  <meta name="description" content="${safeDesc}" />
+  <link rel="canonical" href="${safeUrl}" />
+  <meta property="og:type" content="product" />
+  <meta property="og:title" content="${safeTitle}" />
+  <meta property="og:description" content="${safeDesc}" />
+  <meta property="og:image" content="${safeImg}" />
+  <meta property="og:url" content="${safeUrl}" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${safeTitle}" />
+  <meta name="twitter:description" content="${safeDesc}" />
+  <meta name="twitter:image" content="${safeImg}" />
+  <meta http-equiv="refresh" content="0;url=${safeUrl}" />
+</head>
+<body>
+  <script>window.location.replace(${JSON.stringify(productUrl)});</script>
+  <p>Redirecting to <a href="${safeUrl}">${safeTitle}</a>…</p>
+</body>
+</html>`);
+});
+
 app.get("/api/maintenance", async (_req, res) => {
   try {
     const Setting = (await import("./models/Setting.js")).default;

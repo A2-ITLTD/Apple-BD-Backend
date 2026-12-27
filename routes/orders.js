@@ -883,7 +883,8 @@ router.post("/", orderLimiter, async (req, res) => {
       !billingDetails?.name ||
       !billingDetails?.phone ||
       !billingDetails?.city ||
-      !billingDetails?.zone
+      !billingDetails?.zone ||
+      !billingDetails?.address?.trim()
     ) {
       return res.status(400).json({ error: "Missing required order fields" });
     }
