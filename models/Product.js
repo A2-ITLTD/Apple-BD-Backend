@@ -49,6 +49,10 @@ const ProductSchema = new mongoose.Schema(
     category: { type: String, default: "general" },
     categoryId: { type: mongoose.Schema.Types.ObjectId, ref: "Category" },
     specialPageIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "SpecialPage" }],
+    warranty: {
+      period: { type: String, default: "" },
+      terms: { type: String, default: "" },
+    },
     department: { type: String }, // Brand/department (e.g., ryans, asus, cosrx)
     productType: { type: String, enum: ['general', 'skincare', 'electronics'], default: 'general' },
     // admin-visible badges (e.g. best_seller, hot, new_arrival)

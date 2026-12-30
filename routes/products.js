@@ -616,6 +616,23 @@ router.get("/:id", async (req, res) => {
       .lean();
     if (!prod) return res.status(404).json({ error: "Not found" });
     const safeProd = stripBuyingPrice(prod);
+    if (safeProd.categoryId) {
+      try {
+        const Category = (await import("../models/Category.js")).default;
+        const cat = await Category.findById(safeProd.categoryId)
+          .select("_id name slug")
+          .lean();
+        if (cat) {
+          safeProd.category = {
+            _id: cat._id,
+            name: cat.name,
+            slug: cat.slug,
+          };
+        }
+      } catch {
+        // ignore category lookup errors
+      }
+    }
     // cache product detail for a bit longer (base price only; live offer is applied on read)
     if (redisClient?.isReady) {
       redisClient

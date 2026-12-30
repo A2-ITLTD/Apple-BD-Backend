@@ -6082,6 +6082,12 @@ router.put(
         : null;
       if (status === "delivered") {
         await creditOrderRewardPoints(order);
+        const { stampOrderWarranty } = await import("../lib/warranty.js");
+        // Pathao stays top priority: prefers order.shipment.deliveredAt and never overwrites already-started items.
+        stampOrderWarranty(order, order.shipment?.deliveredAt || new Date());
+      } else if (status === "returned" || status === "cancelled") {
+        const { voidOrderWarranty } = await import("../lib/warranty.js");
+        voidOrderWarranty(order, `Admin status: ${status}`);
       }
       try {
         await order.save();
@@ -8039,6 +8045,117 @@ router.get(
       res.json({ tiers });
     } catch (err) {
       res.status(500).json({ error: err.message || "Could not load saved tiers." });
+    }
+  },
+);
+
+// --- Invoice & Warranty Tracking ---
+
+// GET /api/admin/warranty — flattened per-item warranty rows with search & status filter
+router.get(
+  "/warranty",
+  requireAdmin,
+  requirePermission("orders"),
+  async (req, res) => {
+    try {
+      const { formatInvoiceNumber, getItemWarrantyStatus } = await import("../lib/warranty.js");
+      const q = String(req.query.q || "").trim().toLowerCase();
+      const statusFilter = String(req.query.status || "all").toLowerCase();
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.min(100, Math.max(10, Number(req.query.limit) || 30));
+
+      const orders = await Order.find({ deletedAt: null })
+        .select("orderNumber invoiceNo billingDetails paymentMethod paymentStatus subtotal shipping discount total status items createdAt shipment")
+        .sort({ createdAt: -1 })
+        .limit(500)
+        .lean();
+
+      const now = new Date();
+      let rows = [];
+      for (const o of orders) {
+        const invoiceNo = formatInvoiceNumber(o);
+        const customerName = o.billingDetails?.name || "";
+        const phone = o.billingDetails?.phone || "";
+        (o.items || []).forEach((item, itemIndex) => {
+          const warranty = getItemWarrantyStatus(item, now);
+          const row = {
+            orderId: o._id,
+            itemIndex,
+            invoiceNo,
+            orderNumber: o.orderNumber || "",
+            orderStatus: o.status,
+            productId: item.productId || "",
+            title: item.title || "",
+            image: item.image || "",
+            customerName,
+            phone,
+            payment: {
+              method: o.paymentMethod,
+              status: o.paymentStatus,
+              subtotal: o.subtotal,
+              shipping: o.shipping,
+              discount: o.discount,
+              total: o.total,
+            },
+            warrantyLabel: item.warrantyLabel || "",
+            warrantyDays: Number(item.warrantyDays) || 0,
+            warranty,
+            createdAt: o.createdAt,
+          };
+
+          if (statusFilter !== "all" && warranty.status !== statusFilter) return;
+          if (q) {
+            const hay = `${invoiceNo} ${o.orderNumber || ""} ${customerName} ${phone} ${item.title || ""}`.toLowerCase();
+            if (!hay.includes(q)) return;
+          }
+          rows.push(row);
+        });
+      }
+
+      const total = rows.length;
+      const start = (page - 1) * limit;
+      const items = rows.slice(start, start + limit);
+      res.json({ items, total, page, limit });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not load warranty records." });
+    }
+  },
+);
+
+// PATCH /api/admin/orders/:id/warranty — manually start or void warranty
+router.patch(
+  "/orders/:id/warranty",
+  requireAdmin,
+  requirePermission("orders"),
+  async (req, res) => {
+    try {
+      const { stampOrderWarranty, voidOrderWarranty, getItemWarrantyStatus } = await import("../lib/warranty.js");
+      const order = await Order.findById(req.params.id);
+      if (!order) return res.status(404).json({ error: "Order not found." });
+
+      const action = String(req.body?.action || "").toLowerCase();
+      if (action === "start") {
+        const deliveredAt = req.body?.deliveredAt ? new Date(req.body.deliveredAt) : new Date();
+        stampOrderWarranty(order, deliveredAt, { force: true });
+      } else if (action === "void") {
+        const reason = String(req.body?.reason || "Manually voided by admin").trim();
+        const itemIndex = req.body?.itemIndex ?? null;
+        voidOrderWarranty(order, reason, itemIndex);
+      } else {
+        return res.status(400).json({ error: "Invalid action. Use 'start' or 'void'." });
+      }
+
+      order.updatedAt = new Date();
+      await order.save();
+      res.json({
+        ok: true,
+        items: (order.items || []).map((item) => ({
+          ...item.toObject?.() || item,
+          warranty: getItemWarrantyStatus(item),
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not update warranty." });
     }
   },
 );

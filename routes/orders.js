@@ -21,6 +21,7 @@ import { requirePermission } from "../lib/permissions.js";
 import { getCourierLabelMap } from "../lib/courierDefaults.js";
 import { getActiveOfferMap } from "../lib/offerPricing.js";
 import { normalizePhoneDigits } from "../lib/normalizePhone.js";
+import { parseWarrantyDays } from "../lib/warranty.js";
 import {
   findOrderByIdOrSuffix,
   findOrderByTrackingId,
@@ -430,6 +431,8 @@ const resolveAndQuote = async (
           : Math.max(0, Number(prod.rewardPoints) || 0)
         : 0,
       isPreorder: prod.availability === "pre_order",
+      warrantyDays: parseWarrantyDays(prod.warranty?.period || prod.warrantyPeriod),
+      warrantyLabel: String(prod.warranty?.period || prod.warrantyPeriod || "").trim(),
     });
   }
 

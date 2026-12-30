@@ -21,6 +21,12 @@ const OrderItemSchema = new mongoose.Schema(
     inventoryTracked: { type: Boolean, default: false },
     rewardPoints: { type: Number, default: 0 },
     isPreorder: { type: Boolean, default: false },
+    warrantyDays: { type: Number, default: 0 },
+    warrantyLabel: { type: String, default: "" },
+    warrantyStartsAt: { type: Date, default: null },
+    warrantyEndsAt: { type: Date, default: null },
+    warrantyVoidedAt: { type: Date, default: null },
+    warrantyVoidReason: { type: String, default: "" },
   },
   { _id: false },
 );
@@ -264,6 +270,7 @@ const OrderSchema = new mongoose.Schema({
   editedBy: { type: [EditedBySchema], default: [] },
   returnRequest: { type: ReturnRequestSchema, default: null },
   clientIp: { type: String, default: "" },
+  invoiceNo: { type: String, index: true, sparse: true, unique: true },
   deviceId: { type: String, default: "" },
   userAgent: { type: String, default: "" },
 
@@ -282,6 +289,9 @@ OrderSchema.pre("save", async function () {
   this.updatedAt = new Date();
   if (this.isNew && !this.orderNumber) {
     this.orderNumber = await nextOrderNumber();
+  }
+  if (this.isNew && !this.invoiceNo && this.orderNumber) {
+    this.invoiceNo = `INV-${String(this.orderNumber).replace(/^apl-/i, "")}`;
   }
 });
 

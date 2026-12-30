@@ -24,6 +24,7 @@ const SocialLinkSchema = new mongoose.Schema(
 
 const PolicyItemSchema = new mongoose.Schema(
   {
+    type: { type: String, default: "qa" }, // "qa" | "paragraph"
     question: { type: String, default: "" },
     answer: { type: String, default: "" },
   },
@@ -330,6 +331,7 @@ const SettingsSchema = new mongoose.Schema({
   ],
   policyContent: {
     shipping: { type: [PolicyItemSchema], default: [] },
+    warranty: { type: [PolicyItemSchema], default: [] },
     return: { type: [PolicyItemSchema], default: [] },
     faq: { type: [PolicyItemSchema], default: [] },
     privacy: { type: [PolicySectionSchema], default: [] },
